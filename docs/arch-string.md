@@ -51,6 +51,8 @@ Features=<feature_name>(Friend)[<input_size>-><ft_out>x2]
 ```
 
 - `<feature_name>`: feature set のアーキ名 (`HalfKaHmMerged` / `HalfKP` など)。
+  `halfkp-kingsafety-distinguishgolds` は 2 つの特徴の組なので
+  `HalfKP(Friend)+KingSafety_DistinguishGolds` になる。
 - `(Friend)`: FT を視点ごとに適用することを示す marker。
 - `[<input_size>-><ft_out>x2]`: FT 入力次元 → FT 出力次元。`x2` は手番側 (stm) と
   相手側 (nstm) の 2 視点ぶんの FT 出力を concat することを表す。

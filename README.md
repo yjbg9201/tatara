@@ -103,7 +103,7 @@ vector.
 
 ### Input feature set
 
-`--feature-set` selects one of five (default `halfka-hm-merged`). They differ in
+`--feature-set` selects one of six (default `halfka-hm-merged`). They differ in
 how the kings are included as features:
 
 | `--feature-set` | King handling |
@@ -113,6 +113,7 @@ how the kings are included as features:
 | `halfka-merged` | Kings are included; own-king and enemy-king features share one slot |
 | `halfka-hm-split` | `halfka-split` plus a left-right mirror so the king always sits on one side of the board, compressing king squares 81 → 45 |
 | `halfka-hm-merged` (default) | `halfka-merged` plus the same left-right mirror king-square compression |
+| `halfkp-kingsafety-distinguishgolds` | Kings themselves are not included as piece features; the piece and the attacker counts on each of the 24 squares around the own king are added. Promoted pawns, lances, knights and silvers are kept apart from golds ([details](docs/king-safety-features.md), Japanese only) |
 
 The default `halfka-hm-merged` applies to shogi the same design as Stockfish's
 **HalfKAv2_hm** (left-right king-square mirroring + own-king/enemy-king features
@@ -170,6 +171,9 @@ For building the kernels and running the smoke test, see
   across a run
 - [Fused kernel catalog](docs/kernels/fused-pattern-catalog.md) — which kernel
   does what
+- [HalfKP with features around the king](docs/king-safety-features.md) —
+  training `halfkp-kingsafety-distinguishgolds`, the engines that can load the
+  net, and the feature definition (Japanese only)
 - [Arch string](docs/arch-string.md) — how the architecture-description string
   embedded in the quantised `.bin` header is assembled and checked at load time
   (Japanese only)
@@ -184,7 +188,9 @@ SCReLU / Pairwise activations are specific to this project, so other shogi
 engines such as YaneuraOu cannot necessarily load it as-is; depending on the
 architecture, some nets need additional inference code before they can be
 loaded. A supported LayerStack net can be converted to and from the YaneuraOu
-format with [`net_to_yo` / `net_from_yo`](docs/net-to-yaneuraou.md).
+format with [`net_to_yo` / `net_from_yo`](docs/net-to-yaneuraou.md). For the
+engines that load a Simple net trained with `halfkp-kingsafety-distinguishgolds`,
+see [docs/king-safety-features.md](docs/king-safety-features.md).
 Pre-trained reference nets are attached to the
 [GitHub Releases](https://github.com/SH11235/tatara/releases). To train your
 own net, see the [setup guide](docs/setup.md).

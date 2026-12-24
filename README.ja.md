@@ -94,7 +94,7 @@ v9 以降の checkpoint では再指定不要。v8 以前から resume する場
 
 ### 入力 feature set
 
-`--feature-set` で 5 種から選べる(既定 `halfka-hm-merged`)。玉をどう特徴に含めるかが違う:
+`--feature-set` で 6 種から選べる(既定 `halfka-hm-merged`)。玉をどう特徴に含めるかが違う:
 
 | `--feature-set` | 玉の扱い |
 |---|---|
@@ -103,6 +103,7 @@ v9 以降の checkpoint では再指定不要。v8 以前から resume する場
 | `halfka-merged` | 玉も含める。自玉と敵玉で特徴枠を 1 つに共有する |
 | `halfka-hm-split` | `halfka-split` に加え、玉が常に盤の片側へ来るよう左右反転し、玉マスを 81 → 45 に圧縮 |
 | `halfka-hm-merged`(既定) | `halfka-merged` + 同じ左右反転による玉マス圧縮 |
+| `halfkp-kingsafety-distinguishgolds` | 玉自体は駒の特徴に含めず、自玉の周囲 24 マスの駒と利きの数を特徴に加える。盤上のと・成香・成桂・成銀を金と区別する([詳細](docs/king-safety-features.md)) |
 
 既定の `halfka-hm-merged` は、Stockfish の **HalfKAv2_hm**(玉マスの左右反転 +
 自玉・敵玉の特徴枠を 1 つに共有)と同じ設計を将棋に適用したもの。
@@ -150,6 +151,8 @@ kernel のビルドと smoke test は [docs/setup.ja.md](docs/setup.ja.md)、学
   WDL lambda (`--wdl` / `--start-wdl` / `--end-wdl`) のスケジューリング
 - [Fused kernel catalog](docs/kernels/fused-pattern-catalog.md) — どの kernel
   が何を担うか
+- [玉の周囲の特徴を加えた HalfKP](docs/king-safety-features.md) —
+  `halfkp-kingsafety-distinguishgolds` の学習手順、読み込めるエンジン、特徴の定義
 - [Arch string](docs/arch-string.md) — 量子化 `.bin` header に埋め込むアーキ
   記述文字列の組み立てと load 時照合 (日本語のみ)
 - [YaneuraOu 用 LayerStack net 変換](docs/net-to-yaneuraou.md) —
@@ -163,6 +166,8 @@ tatara が出力する量子化 `.bin` は [rshogi](https://github.com/SH11235/r
 限らず、アーキテクチャによっては推論部の追加実装をしないとロードできない。
 対応する 1536-16-32 LayerStack は
 [`net_to_yo`](docs/net-to-yaneuraou.md) で変換できる。
+`halfkp-kingsafety-distinguishgolds` で学習した Simple net を読めるエンジンは
+[docs/king-safety-features.md](docs/king-safety-features.md#エンジンで使う) を参照。
 学習済みの参考 net は
 [GitHub Releases](https://github.com/SH11235/tatara/releases) に添付している。
 自分で net を学習する場合の環境構築は [docs/setup.ja.md](docs/setup.ja.md) を参照。

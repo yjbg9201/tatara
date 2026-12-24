@@ -97,7 +97,7 @@ tatara の評価・学習ツールは保存された bucket 数 (9) で進行度
 
 ## 対応する feature set と次元
 
-tatara の 5 feature set はいずれも YaneuraOu SFNN feature と同一の
+次の 5 feature set は YaneuraOu SFNN feature と同一の
 Apery-BonaPiece index 規約で恒等一致するため、重みを並べ替えずそのまま移送できる。
 
 | tatara feature set | YaneuraOu feature | `nnue_arch_gen.py` キー |
@@ -118,6 +118,7 @@ YaneuraOu の既定 `SFNN-1536` 構造名を出力し、それ以外は生成器
 YaneuraOu SFNN に受け皿が無いため、次を含む `.bin` は明示的にエラーにする。
 
 - PSQT / Threat / EffectBucket block を持つ net (`arch_str` に該当トークンがある)
+- `halfkp-kingsafety-distinguishgolds` で学習した net
 - routing と合わない bucket 数 (`--assume-kingrank9` は 9、`--assume-progresskpabs` は 1〜9)
 
 前提として、YaneuraOu 側は `DISTINGUISH_GOLDS` 無効 (既定) で build する。有効
