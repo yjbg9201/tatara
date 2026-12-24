@@ -58,6 +58,20 @@ pub const F_KING: u16 = 1548;
 /// 後手王の開始位置
 pub const E_KING: u16 = 1629;
 
+// 金と成り小駒を区別するときの、成り小駒のベースオフセット。区別しないときに玉へ割り当てる
+// 番号と重なるため、[`PIECE_BASE_DISTINGUISH_GOLDS`] と `F_KING` / `E_KING` は併用できない。
+pub const F_PRO_PAWN: u16 = 1548;
+pub const E_PRO_PAWN: u16 = 1629;
+pub const F_PRO_LANCE: u16 = 1710;
+pub const E_PRO_LANCE: u16 = 1791;
+pub const F_PRO_KNIGHT: u16 = 1872;
+pub const E_PRO_KNIGHT: u16 = 1953;
+pub const F_PRO_SILVER: u16 = 2034;
+pub const E_PRO_SILVER: u16 = 2115;
+
+/// 金と成り小駒を区別するときの盤上駒領域の終端
+pub const FE_DISTINGUISH_GOLDS_END: usize = 2196;
+
 /// 駒種・is_friend に対する base offset テーブル（盤上駒用）
 /// `[piece_type as usize][is_friend as usize]` -> base offset
 /// is_friend: 0=enemy, 1=friend
@@ -94,6 +108,17 @@ pub const PIECE_BASE: [[u16; 2]; 15] = [
     [E_DRAGON, F_DRAGON],
 ];
 
+/// [`PIECE_BASE`] のうち成り小駒だけを、金とは別の plane に置いた表。YaneuraOu を
+/// `DISTINGUISH_GOLDS` 付きで build したときの盤上駒の番号と同じ。
+pub const PIECE_BASE_DISTINGUISH_GOLDS: [[u16; 2]; 15] = {
+    let mut table = PIECE_BASE;
+    table[PieceType::ProPawn as usize] = [E_PRO_PAWN, F_PRO_PAWN];
+    table[PieceType::ProLance as usize] = [E_PRO_LANCE, F_PRO_LANCE];
+    table[PieceType::ProKnight as usize] = [E_PRO_KNIGHT, F_PRO_KNIGHT];
+    table[PieceType::ProSilver as usize] = [E_PRO_SILVER, F_PRO_SILVER];
+    table
+};
+
 // =============================================================================
 // BonaPiece
 // =============================================================================
@@ -129,6 +154,18 @@ impl BonaPiece {
     /// # Returns
     /// BonaPiece。玉の場合は king_bonapiece を使用すること。
     pub fn from_piece_square(piece: Piece, sq: Square, perspective: Color) -> BonaPiece {
+        Self::from_piece_square_with(&PIECE_BASE, piece, sq, perspective)
+    }
+
+    /// [`Self::from_piece_square`] と同じ計算を、駒種ごとのベースオフセット表
+    /// ([`PIECE_BASE`] か [`PIECE_BASE_DISTINGUISH_GOLDS`]) を指定して行う。
+    #[inline]
+    pub fn from_piece_square_with(
+        piece_base: &[[u16; 2]; 15],
+        piece: Piece,
+        sq: Square,
+        perspective: Color,
+    ) -> BonaPiece {
         if piece.is_none() {
             return BonaPiece::ZERO;
         }
@@ -151,8 +188,7 @@ impl BonaPiece {
         // 駒の色が視点と同じかどうか
         let is_friend = pc_color == perspective;
 
-        // PIECE_BASE テーブルからベースオフセットを取得
-        let base = PIECE_BASE[pt as usize][is_friend as usize];
+        let base = piece_base[pt as usize][is_friend as usize];
 
         BonaPiece::new(base + sq_index as u16)
     }
@@ -280,5 +316,57 @@ mod tests {
         // 成金は金と同じ扱い
         assert_eq!(PIECE_BASE[PieceType::ProPawn as usize][1], F_GOLD);
         assert_eq!(PIECE_BASE[PieceType::ProPawn as usize][0], E_GOLD);
+    }
+
+    #[test]
+    fn distinguish_golds_table_moves_only_promoted_minor_pieces() {
+        // 成り小駒は FE_OLD_END の後ろに (駒種, 自駒 → 敵駒) の順で 81 マスずつ並ぶ。
+        let mut next = FE_OLD_END;
+        for pt in [
+            PieceType::ProPawn,
+            PieceType::ProLance,
+            PieceType::ProKnight,
+            PieceType::ProSilver,
+        ] {
+            for is_friend in [1, 0] {
+                let base = PIECE_BASE_DISTINGUISH_GOLDS[pt as usize][is_friend];
+                assert_eq!(base as usize, next, "{pt:?} is_friend={is_friend}");
+                next += 81;
+            }
+        }
+        assert_eq!(next, FE_DISTINGUISH_GOLDS_END);
+
+        for pt in (0..PIECE_BASE.len()).filter(|pt| !(9..=12).contains(pt)) {
+            assert_eq!(PIECE_BASE_DISTINGUISH_GOLDS[pt], PIECE_BASE[pt]);
+        }
+    }
+
+    #[test]
+    fn distinguish_golds_separates_a_tokin_from_a_gold() {
+        let sq = Square::new(2, 3);
+        let tokin = Piece::new(Color::White, PieceType::ProPawn);
+        let gold = Piece::new(Color::White, PieceType::Gold);
+        for (perspective, plane, index) in [
+            (Color::Black, E_PRO_PAWN, sq.index()),
+            (Color::White, F_PRO_PAWN, sq.inverse().index()),
+        ] {
+            let separated = |piece| {
+                BonaPiece::from_piece_square_with(
+                    &PIECE_BASE_DISTINGUISH_GOLDS,
+                    piece,
+                    sq,
+                    perspective,
+                )
+            };
+            assert_eq!(separated(tokin).value(), plane + index as u16);
+            assert_eq!(
+                separated(gold),
+                BonaPiece::from_piece_square(gold, sq, perspective)
+            );
+            assert_eq!(
+                BonaPiece::from_piece_square(tokin, sq, perspective),
+                BonaPiece::from_piece_square(gold, sq, perspective)
+            );
+        }
     }
 }
