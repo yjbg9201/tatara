@@ -832,7 +832,9 @@ extern "C" __global__ void ft_fold_virtual(
         value += weights[partner];
     }
     if (effect_bucket_factorize & FT_FOLD_QAT) {
-        value = ft_qat_value(value, feature >= base_ft_in, (effect_bucket_factorize & FT_FOLD_QA_255) != 0);
+        // Rows after the base rows hold Threat (int8 on export) only when Threat pairs exist.
+        const bool threat = feature >= base_ft_in && threat_pair_starts_len >= 2;
+        value = ft_qat_value(value, threat, (effect_bucket_factorize & FT_FOLD_QA_255) != 0);
     }
     combined[i] = value;
 }
@@ -869,7 +871,9 @@ extern "C" __global__ void ft_fold_virtual_f16(
         value += weights[partner];
     }
     if (effect_bucket_factorize & FT_FOLD_QAT) {
-        value = ft_qat_value(value, feature >= base_ft_in, (effect_bucket_factorize & FT_FOLD_QA_255) != 0);
+        // Rows after the base rows hold Threat (int8 on export) only when Threat pairs exist.
+        const bool threat = feature >= base_ft_in && threat_pair_starts_len >= 2;
+        value = ft_qat_value(value, threat, (effect_bucket_factorize & FT_FOLD_QA_255) != 0);
     }
     combined[i] = __float2half_rn(value);
 }

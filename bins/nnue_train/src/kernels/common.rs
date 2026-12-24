@@ -1091,7 +1091,9 @@ pub fn ft_fold_virtual(
         w[i.get()]
     };
     let v = if qat != 0 {
-        ft_qat_value(v, feature >= base_ft_in as usize, qa_255)
+        // base の後ろの行が Threat (書き出しは int8) なのは、Threat の pair があるときだけ。
+        let threat = feature >= base_ft_in as usize && threat_pair_starts.len() >= 2;
+        ft_qat_value(v, threat, qa_255)
     } else {
         v
     };
@@ -1167,7 +1169,9 @@ pub fn ft_fold_virtual_f16(
         w[i.get()]
     };
     let v = if qat != 0 {
-        ft_qat_value(v, feature >= base_ft_in as usize, qa_255)
+        // base の後ろの行が Threat (書き出しは int8) なのは、Threat の pair があるときだけ。
+        let threat = feature >= base_ft_in as usize && threat_pair_starts.len() >= 2;
+        ft_qat_value(v, threat, qa_255)
     } else {
         v
     };
