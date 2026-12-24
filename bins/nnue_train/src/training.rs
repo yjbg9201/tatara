@@ -865,6 +865,19 @@ pub(crate) fn run_training(
                 .into(),
         );
     }
+    validate_king_safety_options(
+        feature_set,
+        &[
+            ("--threat-profile", threat_profile.is_some()),
+            ("--effect-bucket", effect_bucket_config.is_some()),
+            ("--psqt", layerstack.psqt),
+            ("--ft-weight-clamp-i8", cli.ft_weight_clamp_i8),
+            (
+                "--output-format yaneuraou",
+                cli.output_format == OutputFormatArg::Yaneuraou,
+            ),
+        ],
+    )?;
     if threat_profile.is_some() && effect_bucket_config.is_some() {
         return Err("--effect-bucket is mutually exclusive with --threat-profile".into());
     }
@@ -2270,6 +2283,26 @@ pub(crate) fn ft_row_lr_flags(cli: &Cli) -> [(&'static str, Option<f32>); 6] {
             cli.king_region_virtual_lr_mult,
         ),
     ]
+}
+
+/// Rejects LayerStack options that assume every FT row is a base row or a Threat row, which does
+/// not hold for the rows of the king safety features. `options` pairs each such option with
+/// whether it is in use.
+#[cfg(any(feature = "gpu", test))]
+fn validate_king_safety_options(
+    feature_set: FeatureSetSpec,
+    options: &[(&str, bool)],
+) -> Result<(), String> {
+    if feature_set.king_safety_dims() == 0 {
+        return Ok(());
+    }
+    match options.iter().find(|(_, used)| *used) {
+        Some((option, _)) => Err(format!(
+            "--feature-set {} cannot be combined with {option}",
+            feature_set.canonical_name()
+        )),
+        None => Ok(()),
+    }
 }
 
 /// The Threat square factors are wired only into the compact-width Threat kernels with a
@@ -4181,6 +4214,23 @@ mod shared_cli_tests {
                 .to_string()
                 .contains("--threat-lr-mult requires Threat features")
         );
+    }
+
+    #[test]
+    fn king_safety_feature_set_rejects_options_bound_to_other_row_layouts() {
+        let name = "halfkp-kingsafety-distinguishgolds";
+        let cli = parse(&["--feature-set", name]);
+        let spec = validate_shared_cli(&cli, false, false).unwrap().feature_set;
+        assert_eq!(spec, FeatureSet::HalfKpKingSafetyDistinguishGolds.spec());
+
+        assert!(validate_king_safety_options(spec, &[("--psqt", false)]).is_ok());
+        assert_eq!(
+            validate_king_safety_options(spec, &[("--threat-profile", false), ("--psqt", true)])
+                .unwrap_err(),
+            format!("--feature-set {name} cannot be combined with --psqt")
+        );
+        let halfkp = FeatureSet::HalfKp.spec();
+        assert!(validate_king_safety_options(halfkp, &[("--psqt", true)]).is_ok());
     }
 
     #[test]

@@ -4023,6 +4023,9 @@ fn fused_ft_optimizer_matches_separate_launches() -> Result<(), Box<dyn std::err
     let norm = Some(1.0e-2);
     let ranger = OptimizerKind::Ranger;
     let hm_factorized = FeatureSet::HalfKaHmMerged.spec().with_ft_factorize();
+    let king_safety_factorized = FeatureSet::HalfKpKingSafetyDistinguishGolds
+        .spec()
+        .with_ft_factorize();
     let threat_factorized = standard
         .feature_set
         .with_threat_profile(ThreatProfile::CrossSide)
@@ -4041,6 +4044,20 @@ fn fused_ft_optimizer_matches_separate_launches() -> Result<(), Box<dyn std::err
         (
             "hm-factorized-all-optim",
             hm_factorized,
+            all_optim,
+            ranger,
+            norm,
+        ),
+        (
+            "king-safety-factorized-fp32",
+            king_safety_factorized,
+            fp32,
+            ranger,
+            norm,
+        ),
+        (
+            "king-safety-factorized-all-optim",
+            king_safety_factorized,
             all_optim,
             ranger,
             norm,
@@ -4325,6 +4342,10 @@ fn ft_sparse_backward_gradient_matches_host_sum() -> Result<(), Box<dyn std::err
         ("halfkp", standard.feature_set),
         ("halfka-hm", FeatureSet::HalfKaHmMerged.spec()),
         (
+            "king-safety",
+            FeatureSet::HalfKpKingSafetyDistinguishGolds.spec(),
+        ),
+        (
             "threat",
             standard
                 .feature_set
@@ -4353,6 +4374,9 @@ fn ft_sparse_backward_gradient_matches_host_sum() -> Result<(), Box<dyn std::err
         let mut batch = BatchData::smoke_dummy(SMOKE_BATCH, feature_set);
         batch.nnz[1] = 0;
         batch.nnz[2] = 3;
+        // nnz の内側で片方の視点にだけ特徴がある slot は、もう片方が -1 になる。
+        batch.stm_indices[0] = -1;
+        batch.nstm_indices[2] = -1;
         let _ = trainer.step(&batch.as_ref(), 1.0e-3, 0.0, SMOKE_LOSS_WRM)?;
         let (dft_stm, dft_nstm) = trainer.ft_output_grads_to_host_for_test(SMOKE_BATCH)?;
         let (_, grad) = trainer.ft_forward_state_to_host_for_test()?;
@@ -5814,9 +5838,17 @@ fn check_layerstack_king_factors_with_threat_squares_and_qat(
 fn layerstack_ft_fp16_train_and_export_agree_across_lookahead()
 -> Result<(), Box<dyn std::error::Error>> {
     let context = test_cuda_context_reserving_gib(4)?;
-    let feature_set = FeatureSet::HalfKp.spec();
-    for (ft_fp16_out, fp16_opt_state) in [(false, false), (true, true)] {
+    let halfkp = FeatureSet::HalfKp.spec();
+    let king_safety = FeatureSet::HalfKpKingSafetyDistinguishGolds
+        .spec()
+        .with_ft_factorize();
+    for (feature_set, ft_fp16_out, fp16_opt_state) in [
+        (halfkp, false, false),
+        (halfkp, true, true),
+        (king_safety, true, true),
+    ] {
         let options = LayerStackTestOptions {
+            feature_set,
             precision: PrecisionFlags {
                 ft_fp16: true,
                 ft_fp16_out,
@@ -5848,13 +5880,21 @@ fn layerstack_ft_fp16_train_and_export_agree_across_lookahead()
 
         let trained = trainer.validate(&batch.as_ref(), 0.0, SMOKE_LOSS_WRM)?.loss;
         let export = trainer.to_layerstack_weights()?;
-        let mut reference = create_layerstack_trainer_with_options(&context, true, options)?;
+        let mut reference = create_layerstack_trainer_with_options(
+            &context,
+            true,
+            LayerStackTestOptions {
+                feature_set: export.feature_set,
+                ..options
+            },
+        )?;
         reference.load_layerstack_weights(&export)?;
         reference.sync_ft_forward_weights()?;
         assert_eq!(
             reference.ft_forward_state_to_host_for_test()?.0,
             after,
-            "ft_fp16_out={ft_fp16_out}"
+            "{} ft_fp16_out={ft_fp16_out}",
+            feature_set.canonical_name()
         );
         let exported = reference
             .validate(&batch.as_ref(), 0.0, SMOKE_LOSS_WRM)?
@@ -5862,7 +5902,8 @@ fn layerstack_ft_fp16_train_and_export_agree_across_lookahead()
         assert_eq!(
             trained.to_bits(),
             exported.to_bits(),
-            "ft_fp16_out={ft_fp16_out}"
+            "{} ft_fp16_out={ft_fp16_out}",
+            feature_set.canonical_name()
         );
     }
     Ok(())

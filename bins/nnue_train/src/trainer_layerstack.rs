@@ -10069,6 +10069,7 @@ mod tests {
         let base = FeatureSet::HalfKaHmMerged.spec();
         let threat = base.with_threat_profile(ThreatProfile::CrossSide);
         let partial = threat.with_threat_width(32);
+        let king_safety = FeatureSet::HalfKpKingSafetyDistinguishGolds.spec();
         let cases = [
             (base, false),
             (base, true),
@@ -10080,6 +10081,9 @@ mod tests {
             (partial.with_ft_factorize(), true),
             (partial, false),
             (partial, true),
+            (king_safety, true),
+            (king_safety.with_ft_factorize(), false),
+            (king_safety.with_ft_factorize(), true),
         ];
         for (spec, half, ft_qa) in [FtQa::Qa127, FtQa::Qa255]
             .into_iter()
@@ -10110,7 +10114,7 @@ mod tests {
                 trainer.ft_qa = ft_qa;
             }
             let real = spec.ft_weight_len(width);
-            let threat_start = spec.base_ft_in() * width;
+            let threat_start = (spec.ft_in() - spec.threat_dims()) * width;
             let mut master = vec![0.0; spec.train_ft_weight_len(width)];
             // Multiplying half-integers by either FT scale exercises ties-to-even.
             master[..6].copy_from_slice(&[0.5, 1.5, -0.5, -1.5, 300.0, -300.0]);
@@ -10130,6 +10134,15 @@ mod tests {
                     master[virtual_threat + 4..virtual_threat + 6]
                         .copy_from_slice(&[0.875, -0.875]);
                 }
+            }
+            // The king safety rows follow the base rows without a virtual row, and are exported as
+            // i16, so values beyond the int8 range of Threat rows must survive.
+            let king_safety_start = spec.base_ft_in() * width;
+            let king_safety_weights = [0.5, -0.5, 1.75, -1.75, 300.0, -300.0];
+            if spec.king_safety_dims() != 0 {
+                master[king_safety_start..king_safety_start + 6]
+                    .copy_from_slice(&king_safety_weights);
+                cols.extend(king_safety_start..king_safety_start + 6);
             }
             let mut bias = vec![0.013; width];
             bias[..4].copy_from_slice(&[1.5, -1.5, 300.0, -300.0]);
@@ -10199,6 +10212,14 @@ mod tests {
                 Ok(())
             };
             check_copy(&trainer)?;
+            if spec.king_safety_dims() != 0 {
+                let forward = trainer.ft_forward_state_to_host_for_test()?.0.unwrap();
+                let qa = ft_qa.scale() as f32;
+                let expected = king_safety_weights
+                    .map(|w| (w * qa).round_ties_even().clamp(-32768.0, 32767.0) / qa)
+                    .map(forward_value);
+                assert_eq!(forward[king_safety_start..king_safety_start + 6], expected);
+            }
             assert_eq!(trainer.ft_w.to_host_vec(&trainer.stream)?, master);
 
             // Feed a fixed gradient so the optimizer comparison isolates the STE write path.

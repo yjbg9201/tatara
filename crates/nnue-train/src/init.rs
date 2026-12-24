@@ -221,6 +221,10 @@ fn append_samples(block: &mut Vec<f32>, block_len: usize, init: &LayerInit, mag:
 }
 
 /// Sample the real FT rows and append zeroed factorizer rows.
+///
+/// The off-board rows of the king safety features never become active, so they start at zero and
+/// stay zero in the exported net. Engines that treat off-board squares as features then add
+/// nothing for them.
 pub fn sample_ft(
     features: FeatureSetSpec,
     ft_out: usize,
@@ -266,6 +270,9 @@ pub fn sample_ft(
         let (base, threat) = weights.split_at_mut(base_len);
         base.iter_mut().for_each(|w| *w *= base_mag);
         threat.iter_mut().for_each(|w| *w *= threat_mag);
+    }
+    for rows in features.king_safety_wall_rows() {
+        weights[rows.start * ft_out..rows.end * ft_out].fill(0.0);
     }
     weights.resize(train_len, 0.0);
     weights
@@ -645,6 +652,31 @@ mod tests {
             assert_ne!(actual, sample(shape, &changed[index]));
             assert_ne!(actual, sample(shape, &defaults[index]));
         }
+    }
+
+    #[test]
+    fn king_safety_wall_rows_start_at_zero_without_shifting_other_rows() {
+        use shogi_features::FeatureSet;
+
+        let features = FeatureSet::HalfKpKingSafetyDistinguishGolds.spec();
+        let ft_out = 4;
+        let init = SimpleInit::default_uniform().ft_w;
+        let weights = sample_ft(features, ft_out, &init, None);
+        let mut expected = sample(
+            WeightShape::flat(features.ft_in() * ft_out, features.ft_in()),
+            &init,
+        );
+        let mut walls = 0;
+        for rows in features.king_safety_wall_rows() {
+            walls += rows.len();
+            expected[rows.start * ft_out..rows.end * ft_out].fill(0.0);
+        }
+        assert_eq!(walls, 24 * 16);
+        assert_eq!(weights, expected);
+        assert_eq!(
+            weights.iter().filter(|&&w| w == 0.0).count(),
+            walls * ft_out
+        );
     }
 
     #[test]

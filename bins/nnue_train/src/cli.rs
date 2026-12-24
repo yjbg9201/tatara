@@ -462,9 +462,12 @@ pub(crate) struct Cli {
     pub(crate) net_id: String,
 
     /// Input feature set. One of: halfkp, halfka-split, halfka-merged,
-    /// halfka-hm-split, halfka-hm-merged. Determines the FT input dimension and
-    /// the number of active features. The default halfka-hm-merged is
-    /// king-symmetric merged HalfKA.
+    /// halfka-hm-split, halfka-hm-merged, halfkp-kingsafety-distinguishgolds.
+    /// Determines the FT input dimension and the number of active features. The
+    /// default halfka-hm-merged is king-symmetric merged HalfKA.
+    /// halfkp-kingsafety-distinguishgolds is HalfKP with promoted minor pieces
+    /// kept apart from golds, plus the piece and the attacker counts on each
+    /// square around the own king.
     #[arg(long, default_value = "halfka-hm-merged", global = true)]
     pub(crate) feature_set: String,
 

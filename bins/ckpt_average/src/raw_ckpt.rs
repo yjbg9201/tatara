@@ -242,29 +242,35 @@ fn training_feature_spec(id: &CkptIdentity, ft_out: usize) -> io::Result<Feature
     } else {
         None
     };
-    let defended = base
-        .with_threat_profile(ThreatProfile::CrossSide)
-        .with_threat_defended();
-    let threats = ThreatProfile::ALL
-        .into_iter()
-        .map(|profile| base.with_threat_profile(profile))
-        .chain(std::iter::once(defended));
-    #[cfg(feature = "king-features")]
-    let threats = threats.chain(std::iter::once(
-        base.with_threat_profile(ThreatProfile::Full)
-            .with_pinned_pieces(),
-    ));
-    let threats = threats.map(|spec| width.map_or(spec, |width| spec.with_threat_width(width)));
-    let effect_buckets = [
-        EffectBucketConfig::KINGFIXED_2X2,
-        EffectBucketConfig::KINGBUCKETED_2X2,
-        EffectBucketConfig::KINGFIXED_3X3,
-        EffectBucketConfig::KINGBUCKETED_3X3,
-    ]
-    .map(|config| base.with_effect_bucket_config(config));
+    let threats = || {
+        let defended = base
+            .with_threat_profile(ThreatProfile::CrossSide)
+            .with_threat_defended();
+        let threats = ThreatProfile::ALL
+            .into_iter()
+            .map(|profile| base.with_threat_profile(profile))
+            .chain(std::iter::once(defended));
+        #[cfg(feature = "king-features")]
+        let threats = threats.chain(std::iter::once(
+            base.with_threat_profile(ThreatProfile::Full)
+                .with_pinned_pieces(),
+        ));
+        threats.map(|spec| width.map_or(spec, |width| spec.with_threat_width(width)))
+    };
+    let effect_buckets = || {
+        [
+            EffectBucketConfig::KINGFIXED_2X2,
+            EffectBucketConfig::KINGBUCKETED_2X2,
+            EffectBucketConfig::KINGFIXED_3X3,
+            EffectBucketConfig::KINGBUCKETED_3X3,
+        ]
+        .map(|config| base.with_effect_bucket_config(config))
+    };
+    // The rows around the king cannot be combined with Threat rows or effect buckets.
+    let extensible = base.king_safety_dims() == 0;
     std::iter::once(base)
-        .chain(threats)
-        .chain(effect_buckets)
+        .chain(extensible.then(threats).into_iter().flatten())
+        .chain(extensible.then(effect_buckets).into_iter().flatten())
         .filter(|spec| match id.feature_hash {
             Some(hash) => spec.feature_hash() == hash,
             None => *spec == base,
@@ -1140,8 +1146,18 @@ pub(crate) mod tests {
             }
         }
         let effect = plain.with_effect_bucket_config(EffectBucketConfig::KINGFIXED_2X2);
+        let king_safety = FeatureSet::HalfKpKingSafetyDistinguishGolds.spec();
         for (name, spec, version, optimizer, shared_delta, psqt) in [
             ("plain", plain, 11, Ranger, false, false),
+            ("king-safety", king_safety, 12, Sgd, false, false),
+            (
+                "king-safety-factors",
+                king_safety.with_ft_factorize(),
+                11,
+                Ranger,
+                false,
+                false,
+            ),
             (
                 "threat-ranger",
                 threat.with_ft_factorize(),

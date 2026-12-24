@@ -16,7 +16,8 @@
 //!   で固定容量を持つ。有効 slot は position ごとの `nnz` で決まり、下流 kernel は
 //!   `nnz` までしか走査しない。実長超の slot の内容は未規定 (`Batch` reuse で前 batch
 //!   の残骸が残りうる) — `-1` / 範囲外 index の防御 skip は残すが、正しさは `nnz`
-//!   打ち切りが担保する
+//!   打ち切りが担保する。`nnz` の内側の `-1` は、もう片方の視点にだけ特徴がある slot を表し、
+//!   下流 kernel は読み飛ばす
 //! - 並列 prefetch は `std::thread::spawn` + `std::sync::mpsc::sync_channel` の
 //!   minimal wrapper として [`PrefetchedLoader`] (single-thread worker) と
 //!   [`BucketedPrefetchedLoader`] (multi-worker + ring-buffer pool + bucket
@@ -957,6 +958,7 @@ impl From<ShogiProgressKPAbs> for BucketMode {
 ///
 /// - `stm_indices` / `nstm_indices`: shape `[batch_size, max_active]` を flatten
 ///   (row-major、`bi * max_active + j` で参照)。有効 slot は各行の先頭 `nnz[bi]` 個で、
+///   片方の視点にだけ特徴がある slot はもう片方が `-1` になる。
 ///   実長超の slot の内容は未規定 (`reset` は clear せず、下流 kernel は `nnz` 打ち切りで
 ///   読まない)。`with_capacity` は初期値として `-1` を入れるが依存してはならない
 /// - `score`: raw cp (`PackedSfenValue::score` の i16 を f32 cast)
@@ -977,7 +979,8 @@ pub struct Batch {
     pub max_active: usize,
     pub stm_indices: Vec<i32>,
     pub nstm_indices: Vec<i32>,
-    /// position ごとの実 active feature 数。stm / nstm は対称に emit されるため共通。
+    /// position ごとの有効 slot 数。stm / nstm で共通で、active feature 数が視点で異なるときは
+    /// 多いほうに合わせる。
     pub nnz: Vec<i32>,
     pub score: Vec<f32>,
     pub wdl: Vec<f32>,

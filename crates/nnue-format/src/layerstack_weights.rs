@@ -24,7 +24,8 @@
 //!    [`LEGACY_NNUE_VERSION_BUCKETS9`] は本 field を持たず暗黙 `num_buckets = 9`
 //! 3. ft_hash (4 LE u32)
 //! 4. ft_biases LEB128 (magic `COMPRESSED_LEB128` + size + signed LEB128 i16 列)
-//! 5. ft_weights LEB128 (同上、piece 部分 = `halfka_dim * ft_out`、threat 無し)
+//! 5. ft_weights LEB128 (同上、piece 部分 = `halfka_dim * ft_out`、threat 無し)。行は
+//!    [`FeatureSetSpec::ft_file_rows`] の順に並ぶ
 //! 6. **PSQT block (arch_str に `PSQT={num_buckets},` がある場合のみ)**: bias i32 LE
 //!    × num_buckets, weights i32 LE × halfka_dim × num_buckets (feature-major、各
 //!    feat 内 bucket 連番)。scale は `QA * QB = 8128` (bias は 0 固定)。
@@ -119,6 +120,12 @@ pub fn feature_spec_from_arch(
     };
     let mut spec = feature_set.spec();
     let effect_bucket = token("EffectBucket=")?;
+    if spec.king_safety_dims() != 0 && (effect_bucket.is_some() || token("Threat=")?.is_some()) {
+        return Err(invalid(format!(
+            "feature set {} cannot have an EffectBucket or Threat token",
+            spec.canonical_name()
+        )));
+    }
     if let Some(value) = effect_bucket {
         let config = match value {
             "2x2fixed" => EffectBucketConfig::KINGFIXED_2X2,
@@ -712,10 +719,12 @@ pub fn network_hash(feature_hash: u32, ft_out: usize, l2_out: usize) -> u32 {
     compute_fc_hash(ft_out, l2_out) ^ ft_hash(feature_hash, ft_out)
 }
 
+/// Threat 以外の実行の数。
 fn piece_ft_rows(feature_set: &FeatureSetSpec) -> usize {
     feature_set.ft_in() - feature_set.threat_dims()
 }
 
+/// 実行が共有する piece-input 仮想行を、実行の順に返す。玉の周囲の行は仮想行を持たない。
 fn piece_ft_factor_rows<'a>(
     feature_set: &FeatureSetSpec,
     ft_out: usize,
@@ -724,7 +733,7 @@ fn piece_ft_factor_rows<'a>(
     let piece_inputs = feature_set.piece_inputs();
     let nb = feature_set.effect_bucket_config().map_or(1, |cfg| cfg.nb);
     let mode = feature_set.ft_factorize_mode();
-    (0..piece_ft_rows(feature_set)).map(move |feat| {
+    (0..piece_ft_rows(feature_set) - feature_set.king_safety_dims()).map(move |feat| {
         let row = match mode {
             FtFactorizeMode::Base => feat % piece_inputs,
             FtFactorizeMode::PoolEffectBuckets => (feat / nb) % piece_inputs,
@@ -1173,14 +1182,15 @@ impl LayerStackWeights {
         let base_ft_w_n = piece_ft_rows(&self.feature_set) * ft_out;
         let ft_w_base = &self.ft_w[..base_ft_w_n];
         warn_if_i16_saturates("ft_w", ft_w_base, qa_f);
-        let ft_w_i16: Vec<i16> = ft_w_base
-            .iter()
-            .map(|&v| {
+        let mut ft_w_i16 = Vec::with_capacity(base_ft_w_n);
+        for rows in self.feature_set.ft_file_rows() {
+            let block = &ft_w_base[rows.start * ft_out..rows.end * ft_out];
+            ft_w_i16.extend(block.iter().map(|&v| {
                 (qa_f * v as f64)
                     .round()
                     .clamp(i16::MIN as f64, i16::MAX as f64) as i16
-            })
-            .collect();
+            }));
+        }
         write_leb128_tensor_i16(writer, &ft_w_i16)?;
 
         // ---- PSQT block (arch_str に PSQT={num_buckets}, が入っているときのみ) ----
@@ -1742,7 +1752,16 @@ impl LayerStackWeights {
             expected.ft_in() * ft_out
         };
         let ft_w_i16 = read_leb128_tensor_i16(reader, Some(base_ft_w_n))?;
-        let mut ft_w: Vec<f32> = ft_w_i16.iter().map(|&v| v as f32 / qa_f).collect();
+        let mut ft_w = vec![0.0_f32; base_ft_w_n];
+        let mut unread = ft_w_i16.as_slice();
+        for rows in expected.ft_file_rows() {
+            let block;
+            (block, unread) = unread.split_at(rows.len() * ft_out);
+            let row_weights = &mut ft_w[rows.start * ft_out..rows.end * ft_out];
+            for (weight, &v) in row_weights.iter_mut().zip(block) {
+                *weight = v as f32 / qa_f;
+            }
+        }
 
         // PSQT block (with_psqt = true のときのみ): bias i32 × num_buckets + weights
         // i32 × (ft_in * num_buckets) を feature-major row-major で読む。scale は
@@ -2242,6 +2261,76 @@ mod tests {
     }
 
     #[test]
+    fn coalesce_leaves_king_safety_rows_without_a_virtual_row() {
+        use shogi_features::FeatureSet;
+        let spec = FeatureSet::HalfKpKingSafetyDistinguishGolds
+            .spec()
+            .with_ft_factorize();
+        let ft_out = 2;
+        let mut w: Vec<f32> = (0..spec.ft_in() * ft_out).map(|i| i as f32).collect();
+        w.resize(spec.train_ft_in() * ft_out, 1_000_000.0);
+        let out = coalesce_ft_factorized(&spec, ft_out, &w);
+        assert_eq!(out.len(), spec.ft_in() * ft_out);
+        for (i, &v) in out.iter().enumerate() {
+            let shared = if i / ft_out < spec.base_ft_in() {
+                1_000_000.0
+            } else {
+                0.0
+            };
+            assert_eq!(v, i as f32 + shared, "element {i}");
+        }
+    }
+
+    #[test]
+    fn king_safety_rows_come_first_in_the_layerstack_file() {
+        let spec = FeatureSet::HalfKpKingSafetyDistinguishGolds.spec();
+        let (ft_out, l1_out, l2_out, buckets) = (4, 4, 4, 2);
+        let mut net = LayerStackWeights::zeroed(spec, ft_out, l1_out, l2_out, buckets);
+        for (i, v) in net.ft_w.iter_mut().enumerate() {
+            *v = (i / ft_out % 1000) as f32 / QA as f32;
+        }
+        let mut bytes = Vec::new();
+        net.save_quantised(&mut bytes, None).unwrap();
+
+        // header (version / hash / 長さ / arch / bucket 数 / FT hash) と FT bias の後ろが
+        // FT weight の block。
+        let mut reader = &bytes[8..];
+        let mut len = [0; 4];
+        std::io::Read::read_exact(&mut reader, &mut len).unwrap();
+        reader = &reader[u32::from_le_bytes(len) as usize + 8..];
+        read_leb128_tensor_i16(&mut reader, Some(ft_out)).unwrap();
+        let block = read_leb128_tensor_i16(&mut reader, Some(spec.ft_in() * ft_out)).unwrap();
+        let first = |row: usize| usize::from(block[row * ft_out] as u16);
+        assert_eq!(first(0), spec.base_ft_in() % 1000);
+        assert_eq!(first(spec.king_safety_dims()), 0);
+        assert_eq!(first(spec.king_safety_dims() + 5), 5);
+
+        let loaded = LayerStackWeights::load_quantised(
+            &mut &bytes[..],
+            spec,
+            ft_out,
+            l1_out,
+            l2_out,
+            buckets,
+        )
+        .unwrap();
+        assert_eq!(loaded.ft_w, net.ft_w);
+    }
+
+    #[test]
+    fn king_safety_arch_with_extension_tokens_is_rejected() {
+        for arch in [
+            "Features=X,Threat=96320,",
+            "Features=X,EffectBucket=2x2fixed,",
+        ] {
+            let error =
+                feature_spec_from_arch(FeatureSet::HalfKpKingSafetyDistinguishGolds, arch, 4)
+                    .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
     fn coalesce_folds_base_and_threat_pair_virtual_rows() {
         use shogi_features::{FeatureSet, ThreatProfile};
         // factorizer × threat 同居: export 形状 = ft_in() (base+threat)、base 行は
@@ -2352,6 +2441,9 @@ mod tests {
         // (c) threat 行 = 実行 + pair 仮想行、を満たす。`base_ft_in % piece_inputs == 0` も確認。
         let ft_out = 2usize;
         for fs in FeatureSet::ALL {
+            if fs.spec().king_safety_dims() != 0 {
+                continue; // Threat を連結できない。
+            }
             for profile in [
                 ThreatProfile::Full,
                 ThreatProfile::SameClass,

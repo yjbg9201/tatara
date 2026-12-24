@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 
 use shogi_features::EffectBucketConfig;
-use shogi_features::feature_set::{FeatureSet, FeatureSetSpec};
+use shogi_features::feature_set::{FeatureSet, FeatureSetSpec, NO_FEATURE};
 use shogi_features::halfka_hm::ShogiHalfKA_hm;
 use shogi_format::bona_piece::{E_KING, F_KING, FE_OLD_END};
 use shogi_format::types::{BOARD_PIECE_TYPES, Color, HAND_PIECE_TYPES, Piece, PieceType, Square};
@@ -318,7 +318,7 @@ fn golden_halfka_hm_split_kings_only() {
 }
 
 // =============================================================================
-// index-level 不変条件 (全 5 cell)
+// index-level 不変条件 (全 feature set)
 // =============================================================================
 
 #[test]
@@ -338,16 +338,20 @@ fn all_cells_indices_in_range_and_within_max_active() {
                 spec.max_active(),
             );
             for &(stm, nstm) in &features {
+                // 片方の視点にだけある特徴を許すのは、active 数が視点で異なる玉の周囲の特徴だけ。
                 assert!(
-                    stm < ft_in,
-                    "{}: stm index {stm} >= ft_in {ft_in}",
+                    (stm != NO_FEATURE && nstm != NO_FEATURE)
+                        || (spec.king_safety_dims() != 0 && stm != nstm),
+                    "{}: unexpected empty slot",
                     spec.canonical_name()
                 );
-                assert!(
-                    nstm < ft_in,
-                    "{}: nstm index {nstm} >= ft_in {ft_in}",
-                    spec.canonical_name()
-                );
+                for index in [stm, nstm] {
+                    assert!(
+                        index < ft_in || index == NO_FEATURE,
+                        "{}: index {index} >= ft_in {ft_in}",
+                        spec.canonical_name()
+                    );
+                }
             }
         }
     }
@@ -363,25 +367,20 @@ fn all_cells_indices_are_injective_per_perspective() {
         for psv in &records {
             let board = psv.decode();
             let features = collect(&spec, &board);
-            let mut stm: Vec<usize> = features.iter().map(|&(s, _)| s).collect();
-            let mut nstm: Vec<usize> = features.iter().map(|&(_, n)| n).collect();
-            let n = stm.len();
-            stm.sort_unstable();
-            stm.dedup();
-            nstm.sort_unstable();
-            nstm.dedup();
-            assert_eq!(
-                stm.len(),
-                n,
-                "{}: stm index に重複 (衝突)",
-                spec.canonical_name()
-            );
-            assert_eq!(
-                nstm.len(),
-                n,
-                "{}: nstm index に重複 (衝突)",
-                spec.canonical_name()
-            );
+            let stm: Vec<usize> = features.iter().map(|&(s, _)| s).collect();
+            let nstm: Vec<usize> = features.iter().map(|&(_, n)| n).collect();
+            for (side, mut indices) in [("stm", stm), ("nstm", nstm)] {
+                indices.retain(|&index| index != NO_FEATURE);
+                let n = indices.len();
+                indices.sort_unstable();
+                indices.dedup();
+                assert_eq!(
+                    indices.len(),
+                    n,
+                    "{}: {side} index に重複 (衝突)",
+                    spec.canonical_name()
+                );
+            }
         }
     }
 }
@@ -479,7 +478,7 @@ fn merged_cells_fold_enemy_king_without_collision() {
 #[test]
 fn perspective_swap_swaps_stm_nstm_pairs() {
     // 手番を入れ替えると stm/nstm 視点が入れ替わり、各 (stm, nstm) ペアが
-    // (nstm, stm) に整合して入れ替わる。全 5 cell で成立する。
+    // (nstm, stm) に整合して入れ替わる。全 feature set で成立する。
     let records = sample_psv_records();
     for fs in FeatureSet::ALL {
         let spec = fs.spec();
