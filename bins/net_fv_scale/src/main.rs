@@ -11,6 +11,10 @@ use nnue_format::{
     simple_weights::NNUE_VERSION as SIMPLE_NNUE_VERSION,
 };
 
+#[cfg(windows)]
+#[path = "../../common/windows_file_identity.rs"]
+mod windows_file_identity;
+
 const HEADER_LEN: usize = 12;
 const MAX_ARCH_LEN: usize = 16_384;
 
@@ -122,67 +126,12 @@ fn same_file_identity(
     _left: &fs::Metadata,
     _right: &fs::Metadata,
 ) -> io::Result<bool> {
+    use windows_file_identity::windows_file_identity;
+
     Ok(file_identities_match(
-        windows_file_identity(left_path),
-        windows_file_identity(right_path),
+        fs::File::open(left_path).and_then(|file| windows_file_identity(&file)),
+        fs::File::open(right_path).and_then(|file| windows_file_identity(&file)),
     ))
-}
-
-/// Returns the volume serial number and 64-bit file index reported by Windows.
-///
-/// The 64-bit index is suitable for the NTFS volumes used in practice here, but Microsoft does
-/// not guarantee its uniqueness on ReFS; `FILE_ID_INFO` is required for a 128-bit ReFS identity.
-/// This API can also fail on network filesystems, so callers treat failure as an unavailable
-/// identity and fall back to comparing canonical paths.
-#[cfg(windows)]
-fn windows_file_identity(path: &Path) -> io::Result<(u32, u64)> {
-    use std::fs::File;
-    use std::mem::MaybeUninit;
-    use std::os::windows::io::{AsRawHandle, RawHandle};
-
-    #[repr(C)]
-    struct FileTime {
-        low: u32,
-        high: u32,
-    }
-
-    #[repr(C)]
-    struct ByHandleFileInformation {
-        attributes: u32,
-        creation_time: FileTime,
-        last_access_time: FileTime,
-        last_write_time: FileTime,
-        volume_serial_number: u32,
-        file_size_high: u32,
-        file_size_low: u32,
-        number_of_links: u32,
-        file_index_high: u32,
-        file_index_low: u32,
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        #[link_name = "GetFileInformationByHandle"]
-        fn get_file_information_by_handle(
-            file: RawHandle,
-            information: *mut ByHandleFileInformation,
-        ) -> i32;
-    }
-
-    let file = File::open(path)?;
-    let mut information = MaybeUninit::<ByHandleFileInformation>::uninit();
-    // SAFETY: `file` owns a valid handle and `information` points to enough writable memory for
-    // the Windows API structure. The value is read only after the call reports success.
-    if unsafe { get_file_information_by_handle(file.as_raw_handle(), information.as_mut_ptr()) }
-        == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: GetFileInformationByHandle initialized the complete structure on success.
-    let information = unsafe { information.assume_init() };
-    let file_index =
-        (u64::from(information.file_index_high) << 32) | u64::from(information.file_index_low);
-    Ok((information.volume_serial_number, file_index))
 }
 
 #[cfg(any(windows, test))]
@@ -395,27 +344,41 @@ fn validate_simple(
 }
 
 fn rewrite_arch(arch: &str, rewrite: Rewrite) -> Result<String, Box<dyn std::error::Error>> {
-    let fv_tokens = arch
-        .split(',')
-        .enumerate()
-        .filter(|(_, token)| token.starts_with("fv_scale="))
-        .collect::<Vec<_>>();
-    if fv_tokens.len() > 1 {
-        return Err("architecture string contains multiple fv_scale tokens".into());
-    }
-    if let Some((index, token)) = fv_tokens.first()
-        && (*index + 1 != arch.split(',').count() || token["fv_scale=".len()..].is_empty())
-    {
-        return Err("fv_scale is not a canonical trailing architecture token".into());
+    let mut tokens = arch.split(',').collect::<Vec<_>>();
+    let mut scale_index = None;
+    for (index, token) in tokens.iter().enumerate() {
+        if let Some(value) = token.strip_prefix("fv_scale=") {
+            if scale_index.replace(index).is_some() {
+                return Err("architecture string contains multiple fv_scale tokens".into());
+            }
+            if value.is_empty() {
+                return Err("architecture string contains an empty fv_scale token".into());
+            }
+        }
     }
 
-    let base = match fv_tokens.first() {
-        Some((_, token)) => &arch[..arch.len() - token.len() - 1],
-        None => arch,
-    };
     match rewrite {
-        Rewrite::Set(value) => Ok(format!("{base},fv_scale={value}")),
-        Rewrite::Remove => Ok(base.to_string()),
+        Rewrite::Set(value) => {
+            let token = format!("fv_scale={value}");
+            if let Some(index) = scale_index {
+                tokens[index] = &token;
+            } else {
+                let index = tokens
+                    .iter()
+                    .position(|token| {
+                        token.starts_with("ThreatWidth=") || token.starts_with("ls_bucket=")
+                    })
+                    .unwrap_or(tokens.len());
+                tokens.insert(index, &token);
+            }
+            Ok(tokens.join(","))
+        }
+        Rewrite::Remove => {
+            if let Some(index) = scale_index {
+                tokens.remove(index);
+            }
+            Ok(tokens.join(","))
+        }
     }
 }
 
@@ -484,6 +447,51 @@ mod tests {
         let restored = rewrite_fv_scale(&removed, Rewrite::Set(28)).unwrap();
         assert_eq!(restored, with_scale);
         load_real_file(&restored, spec);
+    }
+
+    #[test]
+    fn spec_exports_round_trip_set_and_remove_with_optional_compact_threat() {
+        let plain = FeatureSet::HalfKp.spec();
+        for spec in [
+            plain,
+            plain
+                .with_threat_profile(shogi_features::ThreatProfile::CrossSide)
+                .with_threat_width(2),
+        ] {
+            let routing: shogi_features::BucketSpec =
+                "handmajor4+ownking:2/3/7+oppking:2/3/7".parse().unwrap();
+            let count = routing.num_buckets();
+            let mut net =
+                LayerStackWeights::zeroed(spec, TEST_FT_OUT, TEST_L1_OUT, TEST_L2_OUT, count);
+            net.bucket_spec = Some(routing);
+            let save = |scale| {
+                let mut bytes = Vec::new();
+                net.save_quantised(&mut bytes, scale).unwrap();
+                bytes
+            };
+            let original = save(Some(24));
+            let set = rewrite_fv_scale(&original, Rewrite::Set(37)).unwrap();
+            assert_eq!(set, save(Some(37)));
+            let removed = rewrite_fv_scale(&original, Rewrite::Remove).unwrap();
+            assert_eq!(removed, save(None));
+            let restored = rewrite_fv_scale(&removed, Rewrite::Set(24)).unwrap();
+            assert_eq!(restored, original);
+            for (bytes, scale) in [(&set, Some(37)), (&removed, None), (&restored, Some(24))] {
+                let loaded = LayerStackWeights::load_quantised(
+                    &mut &bytes[..],
+                    spec,
+                    TEST_FT_OUT,
+                    TEST_L1_OUT,
+                    TEST_L2_OUT,
+                    count,
+                )
+                .unwrap();
+                assert_eq!(loaded.bucket_spec, net.bucket_spec);
+                let mut exported = Vec::new();
+                loaded.save_quantised(&mut exported, scale).unwrap();
+                assert_eq!(exported, save(scale));
+            }
+        }
     }
 
     #[test]
@@ -592,8 +600,13 @@ mod tests {
     #[test]
     fn real_yaneuraou_file_with_simple_version_is_rejected() {
         let spec = FeatureSet::HalfKaHmMerged.spec();
-        let net =
-            LayerStackWeights::zeroed(spec, 32, TEST_L1_OUT, TEST_L2_OUT, DEFAULT_NUM_BUCKETS);
+        let net = LayerStackWeights::zeroed(
+            spec,
+            32,
+            TEST_L1_OUT,
+            TEST_L2_OUT,
+            nnue_format::YANEURAOU_LAYER_STACKS,
+        );
         let mut input = Vec::new();
         save_yaneuraou(&mut input, &net).unwrap();
         assert_eq!(read_u32(&input, 0).unwrap(), SIMPLE_NNUE_VERSION);

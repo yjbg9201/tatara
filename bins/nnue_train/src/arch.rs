@@ -34,22 +34,16 @@ pub(crate) const DEFAULT_L1_OUT: usize = 16;
 /// the per-bucket bias-gradient kernel.
 pub(crate) const DEFAULT_L2_OUT: usize = 32;
 
-/// Default LayerStack output bucket count, used when `--num-buckets` is not
-/// given. progress-kpabs assigns each position to `floor(p * num_buckets)`,
-/// so the default 9 keeps the binning + weight-buffer shape identical to the
-/// historical layout and resume-compatible with existing checkpoints. The
-/// trainer accepts `[2, MAX_SUPPORTED_NUM_BUCKETS]`.
-pub(crate) const DEFAULT_NUM_BUCKETS: usize = 9;
+/// Default LayerStack output bucket count for the progress bucket modes, used
+/// when `--num-buckets` is not given. progress-kpabs assigns each position to
+/// `min(N-1, floor(p * N))`. 8 is one of the bucket counts YaneuraOu's
+/// progress-bucket LayerStack accepts without patching. `kingrank9` ignores this
+/// default and uses its fixed 9 buckets. The trainer accepts
+/// `[1, MAX_SUPPORTED_NUM_BUCKETS]`.
+pub(crate) const DEFAULT_NUM_BUCKETS: usize = 8;
 
-/// Maximum supported bucket count without changing the per-bucket weight
-/// backward kernels (`dense_mm_bwd_weight_bucket_tiled_{l2,l3}`). The kernels
-/// hold a fixed 9-register accumulator (`a0..a8`); values up to 9 are silent
-/// skipped via the runtime `num_buckets` arg, but larger N would need a kernel
-/// restructure (register fan-out → `blockIdx.z` grid axis).
-/// kernel の容量仕様だが、CLI validation (test 含む) が非 GPU build でも参照するため
-/// gpu module の外に置く。参照元と同じ cfg で非 GPU の bin 単体 build では消える。
 #[cfg(any(feature = "gpu", test))]
-pub(crate) const MAX_SUPPORTED_NUM_BUCKETS: usize = 9;
+pub(crate) use shogi_features::MAX_LAYERSTACK_BUCKETS as MAX_SUPPORTED_NUM_BUCKETS;
 
 #[cfg(feature = "gpu")]
 mod gpu {
@@ -108,8 +102,8 @@ mod gpu {
     // を single source of truth として参照する。
     pub(crate) const RANGER_DEFAULTS: nnue_train::optimizer::RangerParams =
         nnue_train::optimizer::RangerParams::DEFAULT;
-    /// ranger の beta1。本番経路は `OptimizerKind::beta1()` が種別ごとに解決する
-    /// ため、この const は ranger 既定値で kernel を叩く同等性テスト専用。
+    /// ranger の既定の beta1。本番経路は trainer が `--beta1` か種別の既定値に
+    /// 解決するため、この const は ranger 既定値で kernel を叩く同等性テスト専用。
     #[cfg(test)]
     pub(crate) const BETA1: f32 = RANGER_DEFAULTS.beta1;
     pub(crate) const BETA2: f32 = RANGER_DEFAULTS.beta2;

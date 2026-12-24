@@ -17,7 +17,7 @@
 //! - `dataloader`: PSV file → HalfKA_hm sparse batch + prefetch
 //!   (`Batch { stm_indices, nstm_indices, nnz, score, wdl, per_pos_norm, n_positions }`、
 //!   `PsvFileLoader` / `PrefetchedLoader` / `BucketedPrefetchedLoader`)
-//! - `optimizer`: `OptimizerKind` (ranger / radam / adamw の選択と per-step
+//! - `optimizer`: `OptimizerKind` (ranger / radam / adamw / sgd の選択と per-step
 //!   scalar の解決)、`RangerParams` (ハイパーパラメータ)、
 //!   `radam_compute_step_size_denom` (GPU `radam_step` kernel に渡す値の host 側
 //!   事前計算 helper)
@@ -39,7 +39,13 @@ pub mod dataloader;
 pub mod experiment;
 pub mod init;
 pub mod optimizer;
+pub mod raw_checkpoint;
 pub mod rescore;
 pub mod schedule;
 pub mod trainer;
 pub mod validation;
+
+pub mod loader_state;
+pub mod sampling;
+pub mod wdl_jitter;
+pub mod zstd_psv;

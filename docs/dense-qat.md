@@ -24,18 +24,77 @@ the existing command, keeping global options before `layerstack`:
 `--superbatches` is the absolute endpoint, not the number of added superbatches.
 Use matching explicit learning-rate settings and, for schedules with a horizon,
 `--lr-final-superbatch`. Do not change precision flags along with QAT when testing
-the QAT effect. Resume does not restore an exact data cursor; equal source and loader
-settings do not promise identical input order across runs.
+the QAT effect. When the source checkpoint has its `.loader.json` next to it, both
+branches restore the teacher read position from it and continue with the same
+sequence of teacher positions, whatever the number of decode workers. Without it,
+both branches print a warning and read the teacher from the beginning.
+
+## Warmup
+
+For fresh LayerStack training, add `--qat dense --qat-warmup-steps N`.
+The first N optimizer updates use the same forward/backward path as `--qat off`;
+once the number of completed updates reaches N, the next update uses dense QAT.
+This is an abrupt switch, like nnue-pytorch's `fake_quant_warmup_steps`, independent
+of the learning-rate schedule. Zero enables QAT immediately. The option requires
+dense QAT and is unavailable for Simple.
+
+Warmup gates dense weight/bias quantization, quantized activation/output forward,
+and the corresponding STE backward. FT precision settings and optimizer weight
+clamps stay unchanged: those clamps also apply with `--qat off`.
+
+Held-out loss and accuracy use the QAT state at the current completed-update
+count without advancing it. For example, validation after update N uses dense
+QAT. Integer `.bin` export always quantizes the master weights, including during
+warmup, so its predictions can differ from the floating-point validation path.
+Raw checkpoints preserve the masters, optimizer update count, and warmup setting.
+
+On training resume, an omitted warmup option inherits the saved value; an explicit
+different value is rejected. A checkpoint with QAT warmup cannot resume training with `--qat off`.
+Checkpoints without the field mean no warmup and
+cannot acquire one through ordinary resume. At FT scale 127 warmup checkpoints
+use raw format 18. FT scale 255 uses raw format 19 with or without warmup.
+Readers need to support the saved format. Eval-only and rescore resume skip
+warmup-setting comparison. Eval-only and `--rescore-qat-forward` use the saved
+count and warmup with the effective QAT mode. Forward-only resume with
+`--qat off` omits the warmup setting from startup logs, params, and the recipe
+fingerprint.
+
+Rescore defaults to strict FP32 and requires an effective `--qat off` in that
+mode. Use `--rescore-input` with `--rescore-qat-forward` and `--resume` from a raw
+checkpoint to compare per-record validation scores with an engine's integer
+evaluation. Validation parity applies only to training runs with an FP32 FT
+forward. Diagnostic rescore rejects `--ft-fp16`, `--ft-fp16-out` and `--tf32`.
+The raw checkpoint records the dense QAT mode but does not record the FT weight
+QAT schedule. Match the training run's `--ft-weight-qat` and, when used,
+`--ft-weight-qat-start-sb`.
+
+The diagnostic scores use `<input name>.scores.i16.qat-forward`. The startup
+log, marker and `.meta.json` report the effective dense and FT weight QAT state.
+See the [training quickstart](training-quickstart.md#rescoring-a-teacher-pool-score-sidecar)
+for the rescore options.
+
+When present, the effective setting is printed at startup and recorded as
+`params.qat_warmup_steps`, which participates in the recipe fingerprint. Without
+a requested or inherited setting, the field and warmup log are omitted.
 
 ## Scope and arithmetic
 
 This is **partial dense QAT** on the native CUDA backend (Linux or Windows).
-Cuda-oxide, oxide-parity, rescore, PSQT, and optional L2/L3 shared-delta are rejected when
+Cuda-oxide, oxide-parity, PSQT, and optional L2/L3 shared-delta are rejected when
 QAT is enabled. Ordinary L1 shared weights are supported.
 
-- FT weights, factorizer folding, accumulator and pairwise calculation retain the
-  existing floating-point training path. Its combined output is floored onto the
-  1/127 grid before dense layers. This does not emulate integer FT accumulation.
+- FT accumulates in floating point. Dense QAT at the default FT scale 127
+  floors the pairwise output onto the 1/127 grid. With `--ft-qa 255`, it rounds
+  each factor at scale 255, clamps it to [0, 255], multiplies the two integers,
+  and shifts right by nine bits. It divides the result by 127 for the dense
+  input. The 255-scale export records `qa=255`.
+- `--ft-weight-qat` rounds merged FT weights and bias at the selected FT scale
+  using ties-to-even rounding. It clips piece FT weights and bias to i16
+  `[-32768, 32767]` and Threat weights to i8 `[-127, 127]` before dividing by
+  the FT scale. FP16 mirrors store the resulting values in FP16. At scale 255,
+  fan-in initialization for `halfka-hm-merged` retains nonzero FT weights,
+  allowing FT weight QAT from the first superbatch. At scale 127,
+  `--ft-weight-qat-start-sb N` can delay rounding until superbatch `N`.
 - L1 bucket and shared parameters are summed in f32 before one quantization, as
   in export. Dense weights use f64 scaling, half-away rounding and i8 clipping
   to [-128,127] at scale 64. Biases use scale 8128 and i32 clipping.

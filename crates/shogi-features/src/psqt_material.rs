@@ -120,7 +120,9 @@ fn build_packed_bp_material_table(piece_inputs: usize) -> Vec<f32> {
 /// # Panics
 /// - `out_scaling <= 0.0`
 /// - `num_buckets == 0`
-/// - `spec.piece_inputs() < FE_OLD_END` (公開 5 feature set はいずれも満たす)
+/// - `spec.piece_inputs() < FE_OLD_END` (公開 feature set はいずれも満たす)
+/// - `spec` が玉の周囲の特徴を持つ (成り小駒の plane と玉の周囲の行に駒の価値を割り当てる
+///   定義が無い)
 pub fn psqt_material_values(
     spec: &FeatureSetSpec,
     num_buckets: usize,
@@ -128,6 +130,11 @@ pub fn psqt_material_values(
 ) -> Vec<f32> {
     assert!(out_scaling > 0.0, "out_scaling must be positive");
     assert!(num_buckets > 0, "num_buckets must be positive");
+    assert_eq!(
+        spec.king_safety_dims(),
+        0,
+        "PSQT material is not defined for king safety feature sets"
+    );
 
     let piece_inputs = spec.piece_inputs();
     let king_buckets = spec.king_buckets();
@@ -158,6 +165,22 @@ mod tests {
     use shogi_format::bona_piece::F_KING;
 
     const TEST_NUM_BUCKETS: usize = 9;
+
+    fn psqt_feature_sets() -> impl Iterator<Item = FeatureSet> {
+        FeatureSet::ALL
+            .into_iter()
+            .filter(|fs| fs.spec().king_safety_dims() == 0)
+    }
+
+    #[test]
+    #[should_panic(expected = "not defined for king safety feature sets")]
+    fn psqt_material_values_rejects_king_safety_feature_sets() {
+        psqt_material_values(
+            &FeatureSet::HalfKpKingSafetyDistinguishGolds.spec(),
+            TEST_NUM_BUCKETS,
+            600.0,
+        );
+    }
 
     #[test]
     fn material_constants_pinned() {
@@ -224,7 +247,7 @@ mod tests {
     #[test]
     fn psqt_material_values_shape_all_feature_sets() {
         let scaling = 600.0;
-        for fs in FeatureSet::ALL {
+        for fs in psqt_feature_sets() {
             let spec = fs.spec();
             let vals = psqt_material_values(&spec, TEST_NUM_BUCKETS, scaling);
             assert_eq!(
@@ -245,7 +268,7 @@ mod tests {
     #[test]
     fn psqt_material_values_uniform_across_buckets_all_feature_sets() {
         let scaling = 600.0;
-        for fs in FeatureSet::ALL {
+        for fs in psqt_feature_sets() {
             let spec = fs.spec();
             let vals = psqt_material_values(&spec, TEST_NUM_BUCKETS, scaling);
             // 任意 feat について 9 bucket 全部同じ値 (Material prior は bucket 軸に
@@ -288,7 +311,7 @@ mod tests {
         assert_eq!(v[feat_king * TEST_NUM_BUCKETS], 0.0);
     }
 
-    /// 全 5 feature set で代表 feature の prior が hardcoded な centipawn / scaling
+    /// 各 feature set で代表 feature の prior が hardcoded な centipawn / scaling
     /// と一致することを direct probe で確認する (helper 内のロジックが drift しても
     /// hardcoded 値とは独立なので oracle として機能する)。
     #[test]
@@ -298,7 +321,7 @@ mod tests {
         const ROOK_PRIOR: f32 = 1000.0 / SCALING; // friend rook = +1000 / 600
         const E_DRAGON_PRIOR: f32 = -1200.0 / SCALING; // enemy dragon = -1200 / 600
 
-        for fs in FeatureSet::ALL {
+        for fs in psqt_feature_sets() {
             let spec = fs.spec();
             let v = psqt_material_values(&spec, TEST_NUM_BUCKETS, SCALING);
             let pi = spec.piece_inputs();

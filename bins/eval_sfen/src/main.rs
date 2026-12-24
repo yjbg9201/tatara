@@ -1,17 +1,14 @@
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
-use nnue_format::LayerStackWeights;
+use nnue_format::dense_concat::QuantisedBiases;
 use nnue_format::layerstack_weights::{
-    DEFAULT_L1_OUT, DEFAULT_L2_OUT, DEFAULT_NUM_BUCKETS, FV_SCALE, LEGACY_NNUE_VERSION_BUCKETS9,
-    NNUE_VERSION, QA, QB,
+    DEFAULT_L1_OUT, DEFAULT_L2_OUT, FV_SCALE, LEGACY_IMPLICIT_NUM_BUCKETS,
+    LEGACY_NNUE_VERSION_BUCKETS9, NNUE_VERSION, QA, QB, feature_spec_from_arch,
 };
+use nnue_format::{LayerStackHead, LayerStackWeights};
 use nnue_train::dataloader::BucketMode;
-use shogi_features::{
-    EffectBucketConfig, FeatureSet, FeatureSetSpec, KINGRANK9_NUM_BUCKETS, ShogiProgressKPAbs,
-    ThreatProfile,
-};
+use shogi_features::{FeatureSet, FeatureSetSpec, KINGRANK9_NUM_BUCKETS, ShogiProgressKPAbs};
 use shogi_format::ShogiBoard;
 use shogi_format::types::{Color, Hand, Piece, PieceType, Square};
 
@@ -26,7 +23,7 @@ struct Args {
 
     /// Bucket assignment used when the net was trained: progresskpabs,
     /// progresskpabsq16 or kingrank9. The deprecated spelling progress8kpabs is
-    /// accepted as an alias of progresskpabs.
+    /// accepted as an alias of progresskpabs. Nets with ls_bucket metadata use it automatically.
     #[arg(long, default_value = "progresskpabs")]
     bucket_mode: String,
 
@@ -64,6 +61,15 @@ fn validate_mode_args(
                 )
             })
             .map(Some),
+        BucketMode::Spec(spec) => {
+            if spec.num_buckets() != stored_num_buckets {
+                return Err("bucket spec does not match stored bucket count".into());
+            }
+            if progress_coeff.is_some() {
+                return Err("--progress-coeff is not used with spec routing".into());
+            }
+            Ok(None)
+        }
         BucketMode::KingRank9 => {
             if stored_num_buckets != KINGRANK9_NUM_BUCKETS {
                 return Err(format!(
@@ -82,8 +88,15 @@ fn validate_mode_args(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    let (weights, spec) = load_layerstack(&args.nnue_file)?;
-    let (mode, warning) = BucketMode::parse_cli(&args.bucket_mode)?;
+    let (weights, spec, biases) = load_layerstack(&std::fs::read(&args.nnue_file)?)?;
+    let (mode, warning) = if let Some(spec) = weights.bucket_spec {
+        if !matches!(args.bucket_mode.as_str(), "progresskpabs" | "spec") {
+            return Err("--bucket-mode conflicts with net ls_bucket metadata".into());
+        }
+        (BucketMode::Spec(spec), None)
+    } else {
+        BucketMode::parse_cli(&args.bucket_mode)?
+    };
     if let Some(warning) = warning {
         eprintln!("{warning}");
     }
@@ -102,8 +115,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for pos in positions {
         let board = parse_position(&pos)?;
         let bucket = usize::from(mode.bucket_board(&board, weights.num_buckets));
-        let raw = forward_one_raw(&weights, spec, &board, bucket)?;
-        let cp = raw / args.fv_scale;
+        let raw = forward_one_raw(&weights, spec, &biases, &board, bucket)?;
+        let cp = raw / i64::from(args.fv_scale);
         if args.debug {
             eprintln!("{pos}\tbucket={bucket}\traw={raw}\tcp={cp}");
         }
@@ -113,42 +126,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn load_layerstack(
-    path: &Path,
-) -> Result<(LayerStackWeights, FeatureSetSpec), Box<dyn std::error::Error>> {
-    let bytes = std::fs::read(path)?;
-    let meta = read_arch_meta(&bytes)?;
-    let mut spec = FeatureSet::HalfKaHmMerged.spec();
-    if let Some(effect_bucket_config) = meta.effect_bucket_config {
-        spec = spec.with_effect_bucket_config(effect_bucket_config);
-    }
-    if let Some(threat_profile) = meta.threat_profile {
-        if meta.effect_bucket_config.is_some() {
-            return Err("arch string contains both EffectBucket and Threat tokens".into());
-        }
-        spec = spec.with_threat_profile(threat_profile);
-    }
-    let mut cursor = Cursor::new(&bytes);
-    let weights = LayerStackWeights::load_quantised(
-        &mut cursor,
+    mut bytes: &[u8],
+) -> Result<(LayerStackWeights, FeatureSetSpec, QuantisedBiases), Box<dyn std::error::Error>> {
+    let meta = read_arch_meta(bytes)?;
+    let spec = feature_spec_from_arch(FeatureSet::HalfKaHmMerged, meta.arch, meta.ft_out)?;
+    let with_psqt = LayerStackHead::from_arch(meta.arch)? == LayerStackHead::DenseConcat
+        && meta.arch.split(',').any(|token| token.starts_with("PSQT="));
+    let (weights, biases) = LayerStackWeights::load_quantised_for_integer_eval(
+        &mut bytes,
         spec,
         meta.ft_out,
         meta.l1_out,
         meta.l2_out,
         meta.num_buckets,
+        with_psqt,
     )?;
-    Ok((weights, spec))
+    Ok((weights, spec, biases))
 }
 
-struct ArchMeta {
-    effect_bucket_config: Option<EffectBucketConfig>,
-    threat_profile: Option<ThreatProfile>,
+struct ArchMeta<'a> {
+    arch: &'a str,
     ft_out: usize,
     l1_out: usize,
     l2_out: usize,
     num_buckets: usize,
 }
 
-fn read_arch_meta(bytes: &[u8]) -> Result<ArchMeta, Box<dyn std::error::Error>> {
+fn read_arch_meta(bytes: &[u8]) -> Result<ArchMeta<'_>, Box<dyn std::error::Error>> {
     if bytes.len() < 16 {
         return Err("NNUE file is too short".into());
     }
@@ -164,7 +168,7 @@ fn read_arch_meta(bytes: &[u8]) -> Result<ArchMeta, Box<dyn std::error::Error>> 
     }
     let arch = std::str::from_utf8(&bytes[arch_start..arch_end])?;
     let num_buckets = if version == LEGACY_NNUE_VERSION_BUCKETS9 {
-        DEFAULT_NUM_BUCKETS
+        LEGACY_IMPLICIT_NUM_BUCKETS
     } else {
         if arch_end + 4 > bytes.len() {
             return Err("NNUE num_buckets field extends past end of file".into());
@@ -175,57 +179,17 @@ fn read_arch_meta(bytes: &[u8]) -> Result<ArchMeta, Box<dyn std::error::Error>> 
                 .expect("slice has 4 bytes"),
         ) as usize
     };
+    if num_buckets == 0 {
+        return Err("NNUE num_buckets field is 0".into());
+    }
     let affine_outs = parse_affine_outs(arch);
     Ok(ArchMeta {
-        effect_bucket_config: parse_effect_bucket_config(arch)?,
-        threat_profile: parse_threat_profile(arch)?,
+        arch,
         ft_out: parse_between(arch, "->", "x2]")?,
         l1_out: affine_outs.last().copied().unwrap_or(DEFAULT_L1_OUT),
         l2_out: affine_outs.get(1).copied().unwrap_or(DEFAULT_L2_OUT),
-        num_buckets: if num_buckets == 0 {
-            DEFAULT_NUM_BUCKETS
-        } else {
-            num_buckets
-        },
+        num_buckets,
     })
-}
-
-fn parse_effect_bucket_config(
-    arch: &str,
-) -> Result<Option<EffectBucketConfig>, Box<dyn std::error::Error>> {
-    let Some(value) = parse_token_str(arch, "EffectBucket=") else {
-        return Ok(None);
-    };
-    match value {
-        "2x2fixed" => Ok(Some(EffectBucketConfig::KINGFIXED_2X2)),
-        "2x2bucketed" => Ok(Some(EffectBucketConfig::KINGBUCKETED_2X2)),
-        "3x3fixed" => Ok(Some(EffectBucketConfig::KINGFIXED_3X3)),
-        "3x3bucketed" => Ok(Some(EffectBucketConfig::KINGBUCKETED_3X3)),
-        _ => Err(format!("unsupported EffectBucket value `{value}`").into()),
-    }
-}
-
-fn parse_threat_profile(arch: &str) -> Result<Option<ThreatProfile>, Box<dyn std::error::Error>> {
-    let Some(dims) = parse_token_usize(arch, "Threat=")? else {
-        return Ok(None);
-    };
-    let profile = match parse_token_usize(arch, "ThreatProfile=")? {
-        None | Some(0) => ThreatProfile::Full,
-        Some(1) => ThreatProfile::SameClass,
-        Some(2) => ThreatProfile::SameClassMajorPawn,
-        Some(3) => ThreatProfile::StepAttacker,
-        Some(4) => ThreatProfile::FullSymDedup,
-        Some(10) => ThreatProfile::CrossSide,
-        Some(id) => return Err(format!("unsupported ThreatProfile id {id}").into()),
-    };
-    let expected = shogi_features::threat_dimensions_of(profile);
-    if dims != expected {
-        return Err(format!(
-            "Threat dims/profile mismatch in arch string: dims={dims}, profile={profile}, expected={expected}"
-        )
-        .into());
-    }
-    Ok(Some(profile))
 }
 
 fn parse_affine_outs(arch: &str) -> Vec<usize> {
@@ -260,33 +224,14 @@ fn parse_between(
     Ok(s[start..end].parse()?)
 }
 
-fn parse_token_usize(s: &str, token: &str) -> Result<Option<usize>, Box<dyn std::error::Error>> {
-    Ok(parse_token_str(s, token).map(str::parse).transpose()?)
-}
-
-fn parse_token_str<'a>(s: &'a str, token: &str) -> Option<&'a str> {
-    let start = s.find(token).map(|pos| pos + token.len())?;
-    let end = s[start..]
-        .find(',')
-        .map(|pos| start + pos)
-        .unwrap_or(s.len());
-    Some(s[start..end].split(']').next().unwrap_or(&s[start..end]))
-}
-
 fn forward_one_raw(
     weights: &LayerStackWeights,
     spec: FeatureSetSpec,
+    biases: &QuantisedBiases,
     board: &ShogiBoard,
     bucket: usize,
-) -> Result<i32, Box<dyn std::error::Error>> {
+) -> Result<i64, Box<dyn std::error::Error>> {
     let ft_out = weights.ft_b.len();
-    let l1_out = weights.l1_b.len() / weights.num_buckets;
-    let l2_out = weights.l2_b.len() / weights.num_buckets;
-    let l1_effective = l1_out
-        .checked_sub(L1_SKIP)
-        .ok_or("l1_out must be larger than L1_SKIP")?;
-    let l2_in = l1_effective * 2;
-
     let mut stm_idx = vec![-1_i32; spec.max_active()];
     let mut nstm_idx = vec![-1_i32; spec.max_active()];
     let active = spec.extract_active_features(board, &mut stm_idx, &mut nstm_idx);
@@ -315,15 +260,45 @@ fn forward_one_raw(
         spec.ft_in(),
     );
     for (raw, bias) in stm_ft.iter_mut().zip(&weights.ft_b) {
-        *raw += quant_i32(*bias, QA);
+        *raw += quant_i32(*bias, weights.ft_qa.scale());
     }
     for (raw, bias) in nstm_ft.iter_mut().zip(&weights.ft_b) {
-        *raw += quant_i32(*bias, QA);
+        *raw += quant_i32(*bias, weights.ft_qa.scale());
     }
 
     let mut transformed = vec![0u8; ft_out];
-    pairwise_crelu_to_u8(&stm_ft, &mut transformed[..ft_out / 2]);
-    pairwise_crelu_to_u8(&nstm_ft, &mut transformed[ft_out / 2..]);
+    pairwise_crelu_to_u8(&stm_ft, &mut transformed[..ft_out / 2], weights.ft_qa);
+    pairwise_crelu_to_u8(&nstm_ft, &mut transformed[ft_out / 2..], weights.ft_qa);
+
+    if weights.head == LayerStackHead::DenseConcat {
+        let raw =
+            nnue_format::dense_concat::forward_quantised(weights, biases, bucket, &transformed);
+        let psqt = if let Some(psqt) = &weights.psqt_w {
+            let sum = |indices: &[i32]| -> i64 {
+                indices
+                    .iter()
+                    .filter_map(|&index| usize::try_from(index).ok())
+                    .map(|index| {
+                        i64::from(quant_i32(
+                            psqt[index * weights.num_buckets + bucket],
+                            QA * QB,
+                        ))
+                    })
+                    .sum()
+            };
+            (sum(&stm_idx[..active]) - sum(&nstm_idx[..active])) / 2
+        } else {
+            0
+        };
+        return Ok(i64::from(raw) + psqt);
+    }
+
+    let l1_out = weights.l1_b.len() / weights.num_buckets;
+    let l2_out = weights.l2_b.len() / weights.num_buckets;
+    let l1_effective = l1_out
+        .checked_sub(L1_SKIP)
+        .ok_or("l1_out must be larger than L1_SKIP")?;
+    let l2_in = l1_effective * 2;
 
     let mut l1_total = vec![0i32; l1_out];
     affine_u8_i8(
@@ -359,7 +334,7 @@ fn forward_one_raw(
         1,
     );
 
-    Ok(out[0] + l1_total[l1_effective])
+    Ok(i64::from(out[0] + l1_total[l1_effective]))
 }
 
 fn sparse_ft_forward_raw(
@@ -373,20 +348,31 @@ fn sparse_ft_forward_raw(
         if idx < 0 || idx as usize >= ft_in {
             continue;
         }
-        let base = idx as usize * ft_out;
-        for (row, out_cell) in out.iter_mut().enumerate().take(ft_out) {
-            *out_cell += quant_i32(weights.ft_w[base + row], QA);
+        let (base, width) = weights.feature_set.ft_row_layout(idx as usize, ft_out);
+        for col in 0..width {
+            let row = if col < width / 2 {
+                col
+            } else {
+                ft_out / 2 + col - width / 2
+            };
+            out[row] += quant_i32(weights.ft_w[base + col], weights.ft_qa.scale());
         }
     }
 }
 
-fn pairwise_crelu_to_u8(input: &[i32], output: &mut [u8]) {
+fn pairwise_crelu_to_u8(
+    input: &[i32],
+    output: &mut [u8],
+    ft_qa: nnue_format::layerstack_weights::FtQa,
+) {
     let half = input.len() / 2;
     debug_assert_eq!(output.len(), half);
+    let scale = ft_qa.scale();
+    let shift = ft_qa.product_shift();
     for i in 0..half {
-        let a = input[i].clamp(0, QA);
-        let b = input[half + i].clamp(0, QA);
-        output[i] = ((a * b) >> 7).clamp(0, 126) as u8;
+        let a = input[i].clamp(0, scale);
+        let b = input[half + i].clamp(0, scale);
+        output[i] = ((a * b) >> shift) as u8;
     }
 }
 
@@ -665,6 +651,116 @@ fn remove_hand(board: &mut ShogiBoard, color: Color, pt: PieceType) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shogi_features::ThreatProfile;
+
+    #[test]
+    fn check_detection_on_game_sfens() {
+        let cases = [
+            (
+                "dense opening",
+                "lnsgkgsnl/1r5b1/p1ppppppp/1p7/9/2P4P1/PP1PPPP1P/1B5R1/LNSGKGSNL w - 4",
+                false,
+            ),
+            (
+                "horse diagonal",
+                "lnsgk1snl/1r4g2/p1pppp1pp/6p2/1p5P1/2P6/PP+bPPPP1P/1S5R1/LN1GKGSNL b b 11",
+                true,
+            ),
+            (
+                "promoted knight",
+                "ln2k1BSl/4g4/1S1pppg1p/p1r3p2/5P3/3P2P2/PPN+nP3P/1pGK2S2/L4G2L b NPrbs3p 59",
+                true,
+            ),
+            (
+                "white king checked by promoted knight",
+                "ln2k3l/4+N1+S+B1/1S2ppg1p/p5ps1/3p1P3/3P2P2/PP+rNP3P/1p4S2/LbPK1G2L w RGPgn2p 80",
+                true,
+            ),
+            (
+                "rook rank",
+                "ln6l/2R1k1+S+B1/1S2ppg1p/p5ps1/3p1P3/3P2P2/PP+rNP3P/1p4S2/LbPK1G2L w GPg2n2p 82",
+                true,
+            ),
+        ];
+        for (name, sfen, expected) in cases {
+            assert_eq!(
+                shogi_features::threat::is_in_check(&parse_sfen(sfen).unwrap()),
+                expected,
+                "{name}: {sfen}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_detection_on_discovered_rook_check() {
+        // A silver interposed on 6b blocks the rook on 7b until it moves to 7a.
+        let sfen = "ln6l/2RSk1+S+B1/4ppg1p/p5ps1/3p1P3/3P2P2/PP+rNP3P/1p4S2/LbPK1G2L w GPg2n2p 82";
+        let mut board = parse_sfen(sfen).unwrap();
+        assert!(!shogi_features::threat::is_in_check(&board));
+        board.side_to_move = Color::Black;
+        apply_move(&mut board, "6b7a").unwrap();
+        assert!(shogi_features::threat::is_in_check(&board));
+        assert_eq!(
+            board.board[Square::new(6, 0).index()].piece_type,
+            PieceType::Silver
+        );
+        board.board[Square::new(6, 1).index()] = Piece::NONE;
+        assert!(!shogi_features::threat::is_in_check(&board));
+    }
+
+    #[test]
+    fn exported_wide_spec_nets_evaluate_the_highest_bucket() {
+        let feature_set = FeatureSet::HalfKaHmMerged.spec();
+        for (routing, count) in [
+            ("ownking:2/3/7+oppking:2/3/7", 16),
+            ("handmajor4+ownking:2/3/4/5/6/7/8", 32),
+            ("handmajor4+ownking:2/3/7+oppking:2/3/7", 64),
+        ] {
+            let mut weights = LayerStackWeights::zeroed(feature_set, 4, 4, 4, count);
+            weights.bucket_spec = Some(routing.parse().unwrap());
+            weights.l3_b[count - 1] = 0.25;
+
+            let mut bytes = Vec::new();
+            weights.save_quantised(&mut bytes, None).unwrap();
+            let (weights, features, biases) = load_layerstack(&bytes).unwrap();
+            let mode = BucketMode::Spec(weights.bucket_spec.unwrap());
+            assert_eq!(
+                validate_mode_args(mode, None, weights.num_buckets),
+                Ok(None)
+            );
+            let board = parse_position("sfen 9/4K4/9/9/9/9/9/4k4/9 b Rr 1").unwrap();
+            let bucket = usize::from(mode.bucket_board(&board, weights.num_buckets));
+            assert_eq!(bucket, count - 1);
+            assert_eq!(
+                forward_one_raw(&weights, features, &biases, &board, bucket).unwrap(),
+                i64::from(QA * QB / 4)
+            );
+        }
+    }
+
+    #[test]
+    fn psqt_load_is_supported_only_for_dense_concat() {
+        let spec = FeatureSet::HalfKaHmMerged.spec();
+        for head in [LayerStackHead::SplitSkip, LayerStackHead::DenseConcat] {
+            let mut weights = LayerStackWeights::zeroed_with_head(spec, 4, 16, 32, 1, head);
+            weights.psqt_w = Some(vec![0.0; spec.ft_in()]);
+            let mut bytes = Vec::new();
+            weights.save_quantised(&mut bytes, None).unwrap();
+            match head {
+                LayerStackHead::SplitSkip => assert!(
+                    load_layerstack(&bytes)
+                        .err()
+                        .expect("SplitSkip PSQT net must be rejected")
+                        .to_string()
+                        .contains("PSQT not requested")
+                ),
+                LayerStackHead::DenseConcat => {
+                    let (loaded, _, _) = load_layerstack(&bytes).unwrap();
+                    assert!(loaded.psqt_w.is_some());
+                }
+            }
+        }
+    }
 
     #[test]
     fn bucket_mode_arg_shares_trainer_parse() {
@@ -715,5 +811,76 @@ mod tests {
         assert!(err.contains("requires a 9-bucket net"), "{err}");
         let err = validate_mode_args(BucketMode::KingRank9, Some(coeff), 9).unwrap_err();
         assert!(err.contains("not used"), "{err}");
+    }
+    #[test]
+    fn ft_qa_255_integer_evaluation_matches_float_forward() {
+        use nnue_format::layerstack_weights::FtQa;
+
+        let spec = FeatureSet::HalfKaHmMerged.spec();
+        let mut net =
+            LayerStackWeights::zeroed_with_head(spec, 4, 16, 32, 1, LayerStackHead::DenseConcat);
+        net.ft_qa = FtQa::Qa255;
+        net.ft_b
+            .copy_from_slice(&[280, 160, 280, 200].map(|q| q as f32 / 255.0));
+        net.l1_w[(16 - 2) * 4..(16 - 1) * 4].copy_from_slice(&[1.0, 0.5, 0.0, 0.0]);
+        let board =
+            parse_sfen("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1").unwrap();
+        let mut stm = vec![-1; spec.max_active()];
+        let mut nstm = vec![-1; spec.max_active()];
+        spec.extract_active_features(&board, &mut stm, &mut nstm);
+        let (first, _) = spec.ft_row_layout(stm[0] as usize, 4);
+        net.ft_w[first + 1] = 12.0 / 255.0;
+
+        let mut bytes = Vec::new();
+        net.save_quantised(&mut bytes, None).unwrap();
+        let (loaded, spec, biases) = load_layerstack(&bytes).unwrap();
+        let raw = forward_one_raw(&loaded, spec, &biases, &board, 0).unwrap();
+        let mut float_input = Vec::new();
+        for indices in [&stm, &nstm] {
+            let mut accum = net.ft_b.clone();
+            for &index in indices.iter().filter(|&&i| i >= 0) {
+                let offset = index as usize * 4;
+                for (sum, weight) in accum.iter_mut().zip(&net.ft_w[offset..offset + 4]) {
+                    *sum += weight;
+                }
+            }
+            for i in 0..2 {
+                let pair = accum[i].clamp(0.0, 1.0) * accum[2 + i].clamp(0.0, 1.0);
+                float_input.push(pair * (255.0 * 255.0) / (512.0 * 127.0));
+            }
+        }
+        assert_eq!(raw, 127 * 64 + ((172 * 200) >> 9) * 32);
+        let integer = raw as f32 / (QA * QB) as f32;
+        let float = nnue_format::dense_concat::forward(&net, 0, &float_input);
+        assert!((integer - float).abs() <= 1.5 / 127.0);
+
+        let mut max_pair = [0];
+        pairwise_crelu_to_u8(&[300, 300], &mut max_pair, FtQa::Qa255);
+        assert_eq!(max_pair, [127]);
+    }
+
+    #[test]
+    fn compact_threat_accumulates_into_pairwise_bands() {
+        let spec = FeatureSet::HalfKp
+            .spec()
+            .with_threat_profile(ThreatProfile::CrossSide)
+            .with_threat_width(4);
+        let mut net = LayerStackWeights::zeroed(spec, 8, 2, 2, 2);
+        let base = spec.base_ft_in() * 8;
+        net.ft_w[base..base + 4].copy_from_slice(&[
+            1.0 / 127.0,
+            2.0 / 127.0,
+            -3.0 / 127.0,
+            4.0 / 127.0,
+        ]);
+        let mut output = [0; 8];
+        sparse_ft_forward_raw(
+            &net,
+            &[spec.base_ft_in() as i32, spec.base_ft_in() as i32],
+            &mut output,
+            8,
+            spec.ft_in(),
+        );
+        assert_eq!(output, [2, 4, 0, 0, -6, 8, 0, 0]);
     }
 }

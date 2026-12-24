@@ -15,7 +15,11 @@ workspace = true
 name = "ckpt_average"
 path = "src/main.rs"
 
+[features]
+king-features = ["nnue-format/king-features", "shogi-features/king-features"]
+
 [dependencies]
 clap = { workspace = true }
 nnue-format = { workspace = true }
 shogi-features = { workspace = true }
+nnue-train = { workspace = true }

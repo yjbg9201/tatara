@@ -13,11 +13,14 @@
 //! は `±0.01` 一様初期化と bit-identical な列を返すよう実装してあり、unit
 //! test (`uniform_abs_is_bit_identical_to_reference_xorshift`) が保証する。
 
+use shogi_features::FeatureSetSpec;
+
 /// 重みをサンプリングする確率分布。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Dist {
     /// 全要素 0。
     Zeroed,
+    Constant(f32),
     /// `[-h, +h]` の一様分布 (`h` は [`Scale`] が決める半値幅)。
     Uniform,
     /// 平均 0・標準偏差 `s` の正規分布 (`s` は [`Scale`] が決める)。
@@ -32,6 +35,9 @@ pub enum Scale {
     /// `sqrt(gain / fan_in)`。`effective` を指定した場合は実 fan_in の代わりに
     /// その値を使う (入力次元が疎で実効 fan_in が小さい層を模す用途)。
     FanIn { gain: f32, effective: Option<usize> },
+    /// FT 専用: 駒の行と Threat の行で別々に `sqrt(gain / その行数)` を使う。
+    /// Threat の無い特徴量や FT 以外の層では、全入力次元の `FanIn` と同じ値になる。
+    FanInPerFeature { gain: f32 },
 }
 
 /// 1 つの weight group (weight か bias) の初期化指定。
@@ -148,6 +154,7 @@ fn resolve_scale(scale: Scale, fan_in: usize) -> f32 {
             let f = effective.unwrap_or(fan_in).max(1) as f32;
             (gain / f).sqrt()
         }
+        Scale::FanInPerFeature { gain } => (gain / fan_in.max(1) as f32).sqrt(),
     }
 }
 
@@ -174,9 +181,24 @@ pub fn sample(shape: WeightShape, init: &LayerInit) -> Vec<f32> {
         shape.n
     };
 
-    let mut rng = XorShift::new(init.seed);
     let mut block = Vec::with_capacity(block_len);
+    append_samples(&mut block, block_len, init, mag);
+
+    if init.per_bucket_repeat && shape.num_buckets > 1 {
+        let mut out = Vec::with_capacity(shape.n);
+        for _ in 0..shape.num_buckets {
+            out.extend_from_slice(&block);
+        }
+        out
+    } else {
+        block
+    }
+}
+
+fn append_samples(block: &mut Vec<f32>, block_len: usize, init: &LayerInit, mag: f32) {
+    let mut rng = XorShift::new(init.seed);
     match init.dist {
+        Dist::Constant(value) => block.resize(block.len() + block_len, value),
         Dist::Uniform => {
             for _ in 0..block_len {
                 block.push(rng.next_signed_unit() * mag);
@@ -196,20 +218,67 @@ pub fn sample(shape: WeightShape, init: &LayerInit) -> Vec<f32> {
         }
         Dist::Zeroed => unreachable!("handled above"),
     }
-
-    if init.per_bucket_repeat && shape.num_buckets > 1 {
-        let mut out = Vec::with_capacity(shape.n);
-        for _ in 0..shape.num_buckets {
-            out.extend_from_slice(&block);
-        }
-        out
-    } else {
-        block
-    }
 }
 
-// 既定初期化の group 別固定 seed。`--init-{ft,l1,...}` override を併用しても seed は
-// この固定値を保つので、同じ override 指定なら常に同じ初期重み列を再現する。
+/// Sample the real FT rows and append zeroed factorizer rows.
+///
+/// The off-board rows of the king safety features never become active, so they start at zero and
+/// stay zero in the exported net. Engines that treat off-board squares as features then add
+/// nothing for them.
+pub fn sample_ft(
+    features: FeatureSetSpec,
+    ft_out: usize,
+    init: &LayerInit,
+    threat_seed: Option<u64>,
+) -> Vec<f32> {
+    let real_len = features.ft_weight_len(ft_out);
+    let train_len = features.train_ft_weight_len(ft_out);
+    if init.dist == Dist::Zeroed {
+        return vec![0.0; train_len];
+    }
+
+    let mut weights = Vec::with_capacity(train_len);
+    let threat_dims = features.threat_dims();
+    let base_dims = features.ft_in() - threat_dims;
+    let (base_mag, threat_mag) = match init.scale {
+        Scale::FanInPerFeature { .. } if threat_dims > 0 => (
+            resolve_scale(init.scale, base_dims),
+            resolve_scale(init.scale, threat_dims),
+        ),
+        scale => {
+            let mag = resolve_scale(scale, features.ft_in());
+            (mag, mag)
+        }
+    };
+    let base_len = base_dims * ft_out;
+    if let Some(seed) = threat_seed
+        && threat_dims > 0
+    {
+        append_samples(&mut weights, base_len, init, base_mag);
+        append_samples(
+            &mut weights,
+            real_len - base_len,
+            &LayerInit { seed, ..*init },
+            threat_mag,
+        );
+    } else if base_mag == threat_mag {
+        append_samples(&mut weights, real_len, init, base_mag);
+    } else {
+        // Without a separate threat seed the threat rows continue the base stream, so draw
+        // the whole stream at unit scale and rescale each block (`x * 1.0 * m == x * m`).
+        append_samples(&mut weights, real_len, init, 1.0);
+        let (base, threat) = weights.split_at_mut(base_len);
+        base.iter_mut().for_each(|w| *w *= base_mag);
+        threat.iter_mut().for_each(|w| *w *= threat_mag);
+    }
+    for rows in features.king_safety_wall_rows() {
+        weights[rows.start * ft_out..rows.end * ft_out].fill(0.0);
+    }
+    weights.resize(train_len, 0.0);
+    weights
+}
+
+// The fixed defaults also identify the groups when deriving seeds from --init-seed.
 const DEFAULT_LS_SEEDS: [u64; 5] = [0x100, 0x101, 0x102, 0x103, 0x104];
 const DEFAULT_SIMPLE_SEEDS: [u64; 8] = [
     0x5071_e001,
@@ -221,6 +290,22 @@ const DEFAULT_SIMPLE_SEEDS: [u64; 8] = [
     0x5071_e007,
     0x5071_e008,
 ];
+
+fn group_seed(init_seed: u64, group: u64) -> u64 {
+    fn splitmix64(mut value: u64) -> u64 {
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        value ^ (value >> 31)
+    }
+
+    let seed = splitmix64(init_seed ^ splitmix64(group));
+    // Xorshift needs a nonzero state. Group zero is reserved for this fallback.
+    if seed == 0 {
+        splitmix64(init_seed)
+    } else {
+        seed
+    }
+}
 
 const DEFAULT_HALF_WIDTH: f32 = 0.01;
 
@@ -240,6 +325,7 @@ pub struct LayerStackInit {
     pub l2_b: LayerInit,
     pub l3_w: LayerInit,
     pub l3_b: LayerInit,
+    pub threat_seed: Option<u64>,
 }
 
 impl LayerStackInit {
@@ -250,22 +336,34 @@ impl LayerStackInit {
     /// で 73,305)、固定半値幅では初期活性が CReLU の上限に張り付いて学習初期の勾配が失われる
     /// ため。L1/L2/L3 は fan_in が小さく、固定半値幅でも飽和しない。
     pub fn default_uniform() -> Self {
+        Self::uniform_with_seed(None)
+    }
+
+    pub fn uniform_with_seed(init_seed: Option<u64>) -> Self {
+        let [ft, l1, l1_shared, l2, l3] =
+            DEFAULT_LS_SEEDS.map(|group| init_seed.map_or(group, |seed| group_seed(seed, group)));
         Self {
-            ft_w: LayerInit::uniform_fan_in(DEFAULT_FAN_IN_GAIN, false, DEFAULT_LS_SEEDS[0]),
+            ft_w: LayerInit::uniform_fan_in(DEFAULT_FAN_IN_GAIN, false, ft),
             ft_b: LayerInit::zeroed(),
-            l1_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, DEFAULT_LS_SEEDS[1]),
+            l1_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, l1),
             l1_b: LayerInit::zeroed(),
-            l1_shared_weight: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, DEFAULT_LS_SEEDS[2]),
+            l1_shared_weight: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, l1_shared),
             l1_shared_bias: LayerInit::zeroed(),
-            l2_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, DEFAULT_LS_SEEDS[3]),
+            l2_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, l2),
             l2_b: LayerInit::zeroed(),
-            l3_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, DEFAULT_LS_SEEDS[4]),
+            l3_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, l3),
             l3_b: LayerInit::zeroed(),
+            threat_seed: init_seed.map(|seed| group_seed(seed, 0x105)),
         }
     }
 
+    pub fn apply_ft_bias_override(&mut self, ov: LayerInitOverride, init_seed: Option<u64>) {
+        self.ft_b.seed = init_seed.map_or(0x106, |seed| group_seed(seed, 0x106));
+        ov.apply(&mut self.ft_b);
+    }
+
     /// CLI override (重み側のみ) を該当 group に適用する。`per_bucket_repeat` と
-    /// `seed` は既定値を保ち、`dist` / `scale` だけ差し替える。
+    /// `seed` は保ち、`dist` / `scale` だけ差し替える。
     pub fn apply_weight_override(&mut self, layer: WeightLayer, ov: LayerInitOverride) {
         let target = match layer {
             WeightLayer::Ft => &mut self.ft_w,
@@ -289,20 +387,28 @@ pub struct SimpleInit {
     pub l2_b: LayerInit,
     pub l3_w: LayerInit,
     pub l3_b: LayerInit,
+    pub threat_seed: Option<u64>,
 }
 
 impl SimpleInit {
     /// 既定初期化: weight・bias とも `[-0.01, 0.01]` 一様 (固定 seed)。
     pub fn default_uniform() -> Self {
+        Self::uniform_with_seed(None)
+    }
+
+    pub fn uniform_with_seed(init_seed: Option<u64>) -> Self {
+        let [ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b] = DEFAULT_SIMPLE_SEEDS
+            .map(|group| init_seed.map_or(group, |seed| group_seed(seed, group)));
         Self {
-            ft_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, DEFAULT_SIMPLE_SEEDS[0]),
-            ft_b: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, DEFAULT_SIMPLE_SEEDS[1]),
-            l1_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, DEFAULT_SIMPLE_SEEDS[2]),
-            l1_b: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, DEFAULT_SIMPLE_SEEDS[3]),
-            l2_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, DEFAULT_SIMPLE_SEEDS[4]),
-            l2_b: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, DEFAULT_SIMPLE_SEEDS[5]),
-            l3_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, DEFAULT_SIMPLE_SEEDS[6]),
-            l3_b: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, DEFAULT_SIMPLE_SEEDS[7]),
+            ft_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, ft_w),
+            ft_b: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, ft_b),
+            l1_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, l1_w),
+            l1_b: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, l1_b),
+            l2_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, l2_w),
+            l2_b: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, l2_b),
+            l3_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, l3_w),
+            l3_b: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, l3_b),
+            threat_seed: init_seed.map(|seed| group_seed(seed, 0x5071_e009)),
         }
     }
 
@@ -353,9 +459,10 @@ impl LayerInitOverride {
 /// `--init-<layer>` の SPEC 文字列を解析する。
 ///
 /// 文法:
-/// - `zero`
+/// - `zero` / `const:<value>`
 /// - `uniform:abs:<value>` / `normal:abs:<value>`
 /// - `uniform:fanin` / `uniform:fanin:<gain>` / `uniform:fanin:<gain>:<effective>`
+/// - `uniform:fanin-per-feature` / `uniform:fanin-per-feature:<gain>` (FT 専用)
 /// - `normal:` も同じ scale 部を取る
 ///
 /// 例: `uniform:fanin` (半値幅 `sqrt(1/fan_in)`)、`normal:fanin:2:32`
@@ -364,8 +471,9 @@ pub fn parse_layer_init_spec(spec: &str) -> Result<LayerInitOverride, String> {
     let parts: Vec<&str> = spec.split(':').collect();
     let bad = |msg: &str| {
         format!(
-            "invalid init spec '{spec}': {msg} (expected 'zero', '<uniform|normal>:abs:<value>', \
-             or '<uniform|normal>:fanin[:<gain>[:<effective>]]')"
+            "invalid init spec '{spec}': {msg} (expected 'zero', 'const:<value>', '<uniform|normal>:abs:<value>', \
+             '<uniform|normal>:fanin[:<gain>[:<effective>]]', or \
+             '<uniform|normal>:fanin-per-feature[:<gain>]')"
         )
     };
     let dist = match parts[0] {
@@ -375,6 +483,19 @@ pub fn parse_layer_init_spec(spec: &str) -> Result<LayerInitOverride, String> {
             }
             return Ok(LayerInitOverride {
                 dist: Dist::Zeroed,
+                scale: Scale::Abs(0.0),
+            });
+        }
+        "const" => {
+            let Some(value) = parts
+                .get(1)
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| parts.len() == 2 && v.is_finite())
+            else {
+                return Err(bad("'const' requires one finite value"));
+            };
+            return Ok(LayerInitOverride {
+                dist: Dist::Constant(value),
                 scale: Scale::Abs(0.0),
             });
         }
@@ -426,6 +547,24 @@ pub fn parse_layer_init_spec(spec: &str) -> Result<LayerInitOverride, String> {
             }
             Scale::FanIn { gain, effective }
         }
+        Some("fanin-per-feature") => {
+            let gain = match parts.get(2).copied() {
+                None => 1.0,
+                Some(g) => {
+                    let g: f32 = g
+                        .parse()
+                        .map_err(|_| bad(&format!("'{g}' is not a number")))?;
+                    if !g.is_finite() || g <= 0.0 {
+                        return Err(bad("fanin gain must be finite and > 0"));
+                    }
+                    g
+                }
+            };
+            if parts.len() > 3 {
+                return Err(bad("'fanin-per-feature' takes at most a gain"));
+            }
+            Scale::FanInPerFeature { gain }
+        }
         Some(other) => return Err(bad(&format!("unknown scale kind '{other}'"))),
         None => return Err(bad("missing scale (e.g. ':fanin' or ':abs:0.01')")),
     };
@@ -449,6 +588,154 @@ mod tests {
             v.push((u * 2.0 - 1.0) * scale);
         }
         v
+    }
+
+    #[test]
+    fn default_architecture_weights_match_fixed_seeds_bit_for_bit() {
+        let shape = WeightShape::flat(64, 256);
+        let ls = LayerStackInit::uniform_with_seed(None);
+        let simple = SimpleInit::uniform_with_seed(None);
+        for (init, seed, scale) in [
+            (ls.ft_w, 0x100, 0.0625),
+            (ls.l1_w, 0x101, 0.01),
+            (ls.l1_shared_weight, 0x102, 0.01),
+            (ls.l2_w, 0x103, 0.01),
+            (ls.l3_w, 0x104, 0.01),
+            (simple.ft_w, 0x5071_e001, 0.01),
+            (simple.ft_b, 0x5071_e002, 0.01),
+            (simple.l1_w, 0x5071_e003, 0.01),
+            (simple.l1_b, 0x5071_e004, 0.01),
+            (simple.l2_w, 0x5071_e005, 0.01),
+            (simple.l2_b, 0x5071_e006, 0.01),
+            (simple.l3_w, 0x5071_e007, 0.01),
+            (simple.l3_b, 0x5071_e008, 0.01),
+        ] {
+            let expected = reference_xorshift_init(seed, shape.n, scale);
+            for (actual, expected) in sample(shape, &init).into_iter().zip(expected) {
+                assert_eq!(actual.to_bits(), expected.to_bits(), "group {seed:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_seed_changes_each_randomized_group_and_is_reproducible() {
+        fn groups(seed: Option<u64>) -> [LayerInit; 13] {
+            let ls = LayerStackInit::uniform_with_seed(seed);
+            let simple = SimpleInit::uniform_with_seed(seed);
+            [
+                ls.ft_w,
+                ls.l1_w,
+                ls.l1_shared_weight,
+                ls.l2_w,
+                ls.l3_w,
+                simple.ft_w,
+                simple.ft_b,
+                simple.l1_w,
+                simple.l1_b,
+                simple.l2_w,
+                simple.l2_b,
+                simple.l3_w,
+                simple.l3_b,
+            ]
+        }
+
+        let shape = WeightShape::flat(64, 256);
+        let seeded = groups(Some(0));
+        let repeated = groups(Some(0));
+        let changed = groups(Some(u64::MAX));
+        let defaults = groups(None);
+        let mut seeds = std::collections::BTreeSet::new();
+        for (index, group) in seeded.iter().enumerate() {
+            assert!(seeds.insert(group.seed));
+            let actual = sample(shape, group);
+            assert_eq!(actual, sample(shape, &repeated[index]));
+            assert_ne!(actual, sample(shape, &changed[index]));
+            assert_ne!(actual, sample(shape, &defaults[index]));
+        }
+    }
+
+    #[test]
+    fn king_safety_wall_rows_start_at_zero_without_shifting_other_rows() {
+        use shogi_features::FeatureSet;
+
+        let features = FeatureSet::HalfKpKingSafetyDistinguishGolds.spec();
+        let ft_out = 4;
+        let init = SimpleInit::default_uniform().ft_w;
+        let weights = sample_ft(features, ft_out, &init, None);
+        let mut expected = sample(
+            WeightShape::flat(features.ft_in() * ft_out, features.ft_in()),
+            &init,
+        );
+        let mut walls = 0;
+        for rows in features.king_safety_wall_rows() {
+            walls += rows.len();
+            expected[rows.start * ft_out..rows.end * ft_out].fill(0.0);
+        }
+        assert_eq!(walls, 24 * 16);
+        assert_eq!(weights, expected);
+        assert_eq!(
+            weights.iter().filter(|&&w| w == 0.0).count(),
+            walls * ft_out
+        );
+    }
+
+    #[test]
+    fn seeded_ft_uses_a_separate_threat_stream_and_zero_factorizer_rows() {
+        use shogi_features::{FeatureSet, ThreatProfile};
+
+        let features = FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_threat_profile(ThreatProfile::CrossSide)
+            .with_threat_width(2)
+            .with_ft_factorize();
+        let ft_out = 4;
+        let base_len = features.base_ft_in() * ft_out;
+        let real_len = features.ft_weight_len(ft_out);
+        let run_seed = Some(73);
+        let ls = LayerStackInit::uniform_with_seed(run_seed);
+        let simple = SimpleInit::uniform_with_seed(run_seed);
+        let mut ls_override = ls;
+        ls_override.apply_weight_override(
+            WeightLayer::Ft,
+            parse_layer_init_spec("normal:abs:0.02").unwrap(),
+        );
+        assert_eq!(ls_override.ft_w.seed, ls.ft_w.seed);
+        for (default, seeded, threat_seed) in [
+            (
+                LayerStackInit::default_uniform().ft_w,
+                ls_override.ft_w,
+                ls.threat_seed,
+            ),
+            (
+                SimpleInit::default_uniform().ft_w,
+                simple.ft_w,
+                simple.threat_seed,
+            ),
+        ] {
+            let legacy = sample_ft(features, ft_out, &default, None);
+            let shape = |n| WeightShape::flat(n, features.ft_in());
+            assert_eq!(&legacy[..real_len], sample(shape(real_len), &default));
+            let actual = sample_ft(features, ft_out, &seeded, threat_seed);
+            assert_eq!(&actual[..base_len], sample(shape(base_len), &seeded));
+            let threat_init = LayerInit {
+                seed: threat_seed.unwrap(),
+                ..seeded
+            };
+            assert_ne!(threat_init.seed, seeded.seed);
+            assert_eq!(
+                &actual[base_len..real_len],
+                sample(shape(real_len - base_len), &threat_init)
+            );
+            assert_eq!(actual.len(), features.train_ft_weight_len(ft_out));
+            assert!(actual.len() > real_len);
+            for weights in [&legacy, &actual] {
+                assert!(
+                    weights[real_len..]
+                        .iter()
+                        .all(|weight| weight.to_bits() == 0)
+                );
+            }
+        }
     }
 
     #[test]
@@ -622,5 +909,99 @@ mod tests {
         assert!(parse_layer_init_spec("normal:fanin:0").is_err());
         assert!(parse_layer_init_spec("zero:1").is_err());
         assert!(parse_layer_init_spec("uniform:fanin:1:2:3").is_err());
+        assert!(parse_layer_init_spec("uniform:fanin-per-feature:0").is_err());
+        assert!(parse_layer_init_spec("uniform:fanin-per-feature:1:2").is_err());
+    }
+
+    #[test]
+    fn parse_spec_fanin_per_feature() {
+        assert_eq!(
+            parse_layer_init_spec("uniform:fanin-per-feature").unwrap(),
+            LayerInitOverride {
+                dist: Dist::Uniform,
+                scale: Scale::FanInPerFeature { gain: 1.0 }
+            }
+        );
+        assert_eq!(
+            parse_layer_init_spec("normal:fanin-per-feature:2").unwrap(),
+            LayerInitOverride {
+                dist: Dist::Normal,
+                scale: Scale::FanInPerFeature { gain: 2.0 }
+            }
+        );
+    }
+
+    #[test]
+    fn fanin_per_feature_scales_base_and_threat_rows_by_their_own_row_counts() {
+        use shogi_features::{FeatureSet, ThreatProfile};
+
+        let plain = FeatureSet::HalfKaHmMerged.spec().with_ft_factorize();
+        let threat = plain
+            .with_threat_profile(ThreatProfile::CrossSide)
+            .with_threat_width(2);
+        let ft_out = 4;
+        for dist in [Dist::Uniform, Dist::Normal] {
+            let fan_in = LayerInit {
+                dist,
+                ..LayerStackInit::default_uniform().ft_w
+            };
+            let per_feature = LayerInit {
+                scale: Scale::FanInPerFeature { gain: 1.0 },
+                ..fan_in
+            };
+            let unit = LayerInit {
+                scale: Scale::Abs(1.0),
+                ..per_feature
+            };
+            check_fanin_per_feature(plain, threat, ft_out, fan_in, per_feature, unit);
+        }
+    }
+
+    fn check_fanin_per_feature(
+        plain: FeatureSetSpec,
+        threat: FeatureSetSpec,
+        ft_out: usize,
+        fan_in: LayerInit,
+        per_feature: LayerInit,
+        unit: LayerInit,
+    ) {
+        // Without threat rows the spec equals the fan-in initialisation bit for bit.
+        let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        assert_eq!(
+            bits(sample_ft(plain, ft_out, &per_feature, None)),
+            bits(sample_ft(plain, ft_out, &fan_in, None))
+        );
+
+        let base_dims = threat.ft_in() - threat.threat_dims();
+        let base_len = base_dims * ft_out;
+        let real_len = threat.ft_weight_len(ft_out);
+        let base_mag = (1.0 / base_dims as f32).sqrt();
+        let threat_mag = (1.0 / threat.threat_dims() as f32).sqrt();
+        assert_ne!(threat_mag, base_mag);
+
+        // One stream at unit scale, each block rescaled by its own fan-in.
+        let actual = sample_ft(threat, ft_out, &per_feature, None);
+        let units = sample_ft(threat, ft_out, &unit, None);
+        for (i, (a, u)) in actual[..real_len]
+            .iter()
+            .zip(&units[..real_len])
+            .enumerate()
+        {
+            let mag = if i < base_len { base_mag } else { threat_mag };
+            assert_eq!(a.to_bits(), (u * mag).to_bits(), "row element {i}");
+        }
+        assert!(actual[real_len..].iter().all(|&w| w == 0.0));
+
+        // With a threat seed each block keeps its own stream and its own scale.
+        let seeded = sample_ft(threat, ft_out, &per_feature, Some(91));
+        let seeded_units = sample_ft(threat, ft_out, &unit, Some(91));
+        for (i, (a, u)) in seeded[..real_len]
+            .iter()
+            .zip(&seeded_units[..real_len])
+            .enumerate()
+        {
+            let mag = if i < base_len { base_mag } else { threat_mag };
+            assert_eq!(a.to_bits(), (u * mag).to_bits(), "seeded element {i}");
+        }
     }
 }

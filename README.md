@@ -50,7 +50,7 @@ compare pos/s with and without `--all-optim`):
 cargo run --release --bin nnue-train -- \
   --data /path/to/teacher.psv --progress-coeff /path/to/progress.bin \
   --feature-set halfka-hm-merged --batch-size 65536 --superbatches 8 [--all-optim] \
-  layerstack --ft-out {1536|768} --l1 {16|8} --l2 32
+  layerstack --layerstack-head split-skip --ft-out {1536|768} --l1 {16|8} --l2 32
 
 # HalfKP (simple, no progress needed; the simple trainer requires --win-rate-model)
 cargo run --release --bin nnue-train -- \
@@ -98,12 +98,12 @@ vector.
 
 | Architecture | Subcommand | Structure |
 |---|---|---|
-| **LayerStack** | `layerstack` | Specializes the output layer per position bucket. `--bucket-mode progresskpabs` uses progress coefficients and 2–9 buckets (`progresskpabsq16` is the same routing with integer Q16 arithmetic); `--bucket-mode kingrank9` uses YaneuraOu KingRank9 with exactly 9 buckets and no progress coefficients. FT output `--ft-out` (default 1536) → `--l1` (default 16) → `--l2` (default 32) |
+| **LayerStack** | `layerstack` | Specializes the output layer per position bucket. `--bucket-mode progresskpabs` uses progress coefficients and 1–64 buckets, 8 by default (`progresskpabsq16` is the same routing with integer Q16 arithmetic); `--bucket-mode kingrank9` uses YaneuraOu KingRank9 with exactly 9 buckets (selected when `--num-buckets` is omitted) and no progress coefficients. FT output `--ft-out` (default 1536) → `--l1` (default 16) → `--l2` (default 32) |
 | **Simple** | `simple` | A plain NNUE with no bucket split (FT → 2 hidden layers → single output). Layer dimensions are set with `--arch <l1>x2-<l2>-<l3>` (`l1` = FT output, `l2`/`l3` = hidden layers; default `256x2-32-32`); activation crelu / screlu / pairwise |
 
 ### Input feature set
 
-`--feature-set` selects one of five (default `halfka-hm-merged`). They differ in
+`--feature-set` selects one of six (default `halfka-hm-merged`). They differ in
 how the kings are included as features:
 
 | `--feature-set` | King handling |
@@ -113,6 +113,7 @@ how the kings are included as features:
 | `halfka-merged` | Kings are included; own-king and enemy-king features share one slot |
 | `halfka-hm-split` | `halfka-split` plus a left-right mirror so the king always sits on one side of the board, compressing king squares 81 → 45 |
 | `halfka-hm-merged` (default) | `halfka-merged` plus the same left-right mirror king-square compression |
+| `halfkp-kingsafety-distinguishgolds` | Kings themselves are not included as piece features; the piece and the attacker counts on each of the 24 squares around the own king are added. Promoted pawns, lances, knights and silvers are kept apart from golds ([details](docs/king-safety-features.md), Japanese only) |
 
 The default `halfka-hm-merged` applies to shogi the same design as Stockfish's
 **HalfKAv2_hm** (left-right king-square mirroring + own-king/enemy-king features
@@ -147,6 +148,8 @@ For building the kernels and running the smoke test, see
 
 ## Documentation
 
+- [Partial Threat width](docs/partial-threat-width.md): train and export compact Threat rows mapped to both pairwise FT halves.
+
 - [Dense QAT continuation](docs/dense-qat.md): compare ordinary and quantization-aware tails from the same raw checkpoint.
 
 - [Setup guide](docs/setup.md) — per-OS guidance, native CUDA / cuda-oxide build
@@ -157,6 +160,8 @@ For building the kernels and running the smoke test, see
   training the LayerStack bucket coefficients and surveying the bucket split
 - [End-to-end training benchmark](docs/bench-pos.md) — reproducible real-data
   throughput measurement on Linux/WSL and native Windows
+- [Compressed PSV teachers](docs/compressed-teacher.md) — converting PSV to
+  `.psv.zst` with `psv-zstd` and training on it without decompressing to disk
 - [Held-out validation](docs/held-out-validation.md) — `test_loss` / `test_acc`
   setup, choosing the held-out source, and reading the metrics
 - [FT precision diagnostics](docs/precision-diagnostics.md) — sampled moment
@@ -166,6 +171,9 @@ For building the kernels and running the smoke test, see
   across a run
 - [Fused kernel catalog](docs/kernels/fused-pattern-catalog.md) — which kernel
   does what
+- [HalfKP with features around the king](docs/king-safety-features.md) —
+  training `halfkp-kingsafety-distinguishgolds`, the engines that can load the
+  net, and the feature definition (Japanese only)
 - [Arch string](docs/arch-string.md) — how the architecture-description string
   embedded in the quantised `.bin` header is assembled and checked at load time
   (Japanese only)
@@ -180,7 +188,9 @@ SCReLU / Pairwise activations are specific to this project, so other shogi
 engines such as YaneuraOu cannot necessarily load it as-is; depending on the
 architecture, some nets need additional inference code before they can be
 loaded. A supported LayerStack net can be converted to and from the YaneuraOu
-format with [`net_to_yo` / `net_from_yo`](docs/net-to-yaneuraou.md).
+format with [`net_to_yo` / `net_from_yo`](docs/net-to-yaneuraou.md). For the
+engines that load a Simple net trained with `halfkp-kingsafety-distinguishgolds`,
+see [docs/king-safety-features.md](docs/king-safety-features.md).
 Pre-trained reference nets are attached to the
 [GitHub Releases](https://github.com/SH11235/tatara/releases). To train your
 own net, see the [setup guide](docs/setup.md).
@@ -196,6 +206,8 @@ own net, see the [setup guide](docs/setup.md).
 | **LayerStack shared parameters** | `l1_shared_weight` and `l1_shared_bias` are the bucket-independent L1 terms initialized by `--init-l1-shared`; `--stack-shared-delta` adds zero-initialized shared terms to L2/L3 during training |
 | **PSV** | PackedSfenValue — a training-data format from bullet-shogi (one position + score + WDL) |
 | **DL** | Deep learning — the model-derived score label stored alongside the base search score in a dual-label PSV |
+| **zstd / `.psv.zst`** | Zstandard compression. A `.psv.zst` teacher is a PSV stored in the Zstandard seekable format; see [docs/compressed-teacher.md](docs/compressed-teacher.md) |
+| **XXH64** | The 64-bit xxHash, a fast non-cryptographic checksum. `psv-zstd` uses it to check compressed teachers against their source |
 | **HCPE** | HuffmanCodedPosAndEval — the 38-byte Apery / dlshogi position, score, move, and game-result format |
 | **KP / KP-abs** | King-Piece relative feature and its absolute-value variant (for progress / entering-king detection) |
 | **Q16** | Fixed-point values scaled by 65536 (16 fractional bits). `--bucket-mode progresskpabsq16` quantises the progress coefficients and bucket thresholds this way |
@@ -206,9 +218,12 @@ own net, see the [setup guide](docs/setup.md).
 | **CReLU / SCReLU / Pairwise** | NNUE activation functions. CReLU = Clipped ReLU, SCReLU = Squared Clipped ReLU, Pairwise = elementwise product of the first and second halves, halving the input dimension. Selected by `--activation` on the `simple` architecture |
 | **RAdam / Ranger** | Rectified Adam / Ranger optimizer (Ranger = RAdam + lookahead) |
 | **WRM** | Win-rate model loss (from bullet `--win-rate-model`) |
+| **WSD** | Warmup-stable-decay — a learning-rate schedule that warms up, holds the peak, and decays at the end (`--lr-schedule wsd`); see [docs/training-schedule.md](docs/training-schedule.md#warmup-stable-decay-wsd) |
 | **QA / QB / FV_SCALE** | Quantisation scale constants. QA = the FT weight / bias quantisation multiplier (on the `simple` architecture it is set by the activation: 127 for CReLU / Pairwise, 255 for SCReLU); QB = dense-weight scale (64). FV_SCALE converts the net output back to a centipawn evaluation. On `simple`, activation outputs are always on a 127 scale, so the default is `round(127 × QB / training scale)`; `--fv-scale` overrides it, while omission retains the value from a v9+ resume checkpoint, then from an `--init-from` input net |
 | **WDL** | Win/Draw/Loss — the game-result target (1.0 / 0.5 / 0.0) blended against the teacher score by the WDL lambda; see [docs/training-schedule.md](docs/training-schedule.md) |
+| **WLD** | Win/Loss/Draw — the game result that the `--wld-skip` sampling option compares with the target score |
 | **FNV-1a** | Fowler–Noll–Vo hash, variant 1a — a simple non-cryptographic hash. The trainer uses its 64-bit form for the recipe fingerprint stored in resume checkpoints |
+| **SHA-256** | Secure Hash Algorithm 2 with a 256-bit digest. The trainer stores the SHA-256 of the progress coefficient file in `*.loader.json` so that a resume with bucket-based skipping can detect a changed file |
 | **CV** | Coefficient of variation — sample standard deviation divided by the mean, reported as a percentage for benchmark run-to-run variability |
 | **SPRT** | Sequential Probability Ratio Test — a method that plays two nets against each other and sequentially tests the strength difference. Used to confirm the quality of a trained net |
 | **superbatch** | A bullet term: the unit of "multiple batches treated as one, advancing the lr/wdl scheduler" |
@@ -222,6 +237,12 @@ own net, see the [setup guide](docs/setup.md).
 - [bullet](https://github.com/jw1912/bullet) — upstream (NNUE training framework)
 - [bullet-shogi](https://github.com/SH11235/bullet-shogi) — a shogi-oriented fork of bullet
 - [cuda-oxide](https://github.com/NVlabs/cuda-oxide) — the Rust → PTX rustc backend
+
+## Sponsoring
+
+You can support development through [GitHub Sponsors](https://github.com/sponsors/SH11235). The "レシピ" (Recipe) tier gives you access to a private
+repository with NNUE training recipes and match results, and to the [sponsor experiment records](https://nnue-lab.sh11235.com/sponsor)
+on NNUE Lab (training curves and match results). These materials are in Japanese.
 
 ## License
 

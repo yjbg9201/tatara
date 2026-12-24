@@ -40,7 +40,7 @@ struct Args {
     /// omit it when that run exported without one.
     #[arg(long, value_name = "N", value_parser = parse_positive_i32)]
     fv_scale: Option<i32>,
-    /// Quantised .bin with the same architecture to compare the output against.
+    /// Quantised .bin with the same architecture and bucket spec to compare the output against.
     #[arg(long, value_name = "BIN")]
     reference: Option<PathBuf>,
 }
@@ -78,13 +78,21 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .map(|p| raw_ckpt::read_ckpt_info(p).map_err(|e| format!("{}: {e}", p.display())))
         .collect::<Result<Vec<_>, _>>()?;
-    for (path, info) in paths.iter().zip(&infos) {
-        raw_ckpt::layerstack_layout(&info.identity)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    let first_key = infos[0].identity.compat_key();
+    let load_layout = |path: &Path, info: &raw_ckpt::CkptInfo| {
+        raw_ckpt::layerstack_layout(&info.identity).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let layout = load_layout(paths[0], &infos[0])?;
+    let first_key = infos[0].identity.compat_key(&layout);
     for (path, info) in paths.iter().zip(&infos).skip(1) {
-        let key = info.identity.compat_key();
+        let other = load_layout(path, info)?;
+        if other.head != layout.head {
+            return Err(format!(
+                "{} does not match the first checkpoint's LayerStack head",
+                path.display()
+            )
+            .into());
+        }
+        let key = info.identity.compat_key(&other);
         if key != first_key {
             return Err(format!(
                 "{} does not match the first checkpoint's architecture ({key:?} vs {first_key:?})",
@@ -96,7 +104,6 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     if args.mode == Mode::Ema && infos.windows(2).any(|w| w[0].superbatch >= w[1].superbatch) {
         return Err("--mode ema needs checkpoints in strictly increasing superbatch order".into());
     }
-    let layout = raw_ckpt::layerstack_layout(&infos[0].identity)?;
 
     println!(
         "architecture: {} ft_out={} l1={} l2={} buckets={} bucket_mode={} ft_factorize={} qat_dense={}",
@@ -119,24 +126,41 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let groups = raw_ckpt::weighted_average(&paths, &infos, &coefficients)?;
+    let groups = raw_ckpt::weighted_average(&layout, &paths, &infos, &coefficients)?;
     let weights = raw_ckpt::to_layerstack_weights(&layout, groups);
     write_new(&args.output, |w| weights.save_quantised(w, args.fv_scale))?;
     println!("output: {}", args.output.display());
 
     if let Some(reference) = &args.reference {
         let load = |p: &Path| -> io::Result<LayerStackWeights> {
-            LayerStackWeights::load_quantised(
+            LayerStackWeights::load_quantised_with_psqt(
                 &mut io::BufReader::new(fs::File::open(p)?),
                 layout.export_spec(),
                 layout.ft_out,
                 layout.l1_out,
                 layout.l2_out,
                 layout.num_buckets,
+                layout.with_psqt,
             )
         };
         let ours = load(&args.output)?;
-        let theirs = load(reference)?;
+        let theirs =
+            load(reference).map_err(|e| format!("reference {}: {e}", reference.display()))?;
+        if ours.head != theirs.head {
+            return Err("reference LayerStack head does not match the averaged checkpoints".into());
+        }
+        if ours.bucket_spec != theirs.bucket_spec {
+            let show = |spec: Option<_>| {
+                spec.map_or_else(|| "none".to_string(), |s| format!("ls_bucket={s}"))
+            };
+            return Err(format!(
+                "reference {} bucket spec mismatch: expected {}, found {}",
+                reference.display(),
+                show(ours.bucket_spec),
+                show(theirs.bucket_spec)
+            )
+            .into());
+        }
         for line in compare_quantised(&ours, &theirs) {
             println!("vs reference: {line}");
         }
@@ -175,12 +199,18 @@ fn compare_quantised(a: &LayerStackWeights, b: &LayerStackWeights) -> Vec<String
         ("l3_b", &a.l3_b, &b.l3_b),
     ];
     tensors
-        .iter()
+        .into_iter()
+        .chain(
+            a.psqt_w
+                .as_deref()
+                .zip(b.psqt_w.as_deref())
+                .map(|(x, y)| ("psqt_w", x, y)),
+        )
         .map(|(name, x, y)| {
-            let changed = x.iter().zip(*y).filter(|(p, q)| p != q).count();
+            let changed = x.iter().zip(y).filter(|(p, q)| p != q).count();
             let max_diff = x
                 .iter()
-                .zip(*y)
+                .zip(y)
                 .map(|(p, q)| (p - q).abs())
                 .fold(0f32, f32::max);
             format!(
@@ -195,7 +225,10 @@ fn compare_quantised(a: &LayerStackWeights, b: &LayerStackWeights) -> Vec<String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use raw_ckpt::tests::{FT_OUT, L1, L2, NB, layout, pattern, temp_path, write_ckpt};
+    use raw_ckpt::tests::{
+        FT_OUT, L1, L2, NB, layout, pattern, temp_path, train_spec, write_ckpt,
+        write_ckpt_versioned,
+    };
 
     const TOPO: [u64; 4] = [FT_OUT as u64, L1 as u64, L2 as u64, NB as u64];
 
@@ -288,11 +321,62 @@ mod tests {
     }
 
     #[test]
+    fn averages_three_axis_checkpoints_into_a_64_bucket_net() {
+        let mode = "spec:handmajor4+ownking:2/3/7+oppking:2/3/7";
+        let topology = [FT_OUT as u64, L1 as u64, L2 as u64, 64];
+        let a = temp_path("three-axis-a.ckpt");
+        let b = temp_path("three-axis-b.ckpt");
+        let out = temp_path("three-axis.bin");
+        for (path, superbatch, bias) in [(&a, 20, 0.25), (&b, 40, 0.75)] {
+            write_ckpt_versioned(
+                path,
+                11,
+                train_spec(),
+                superbatch,
+                topology,
+                mode,
+                |g, i| {
+                    if g == 9 && i == 63 { bias } else { 0.0 }
+                },
+            );
+        }
+        run(&args(vec![a, b], out.clone())).unwrap();
+        let bytes = fs::read(out).unwrap();
+        assert_eq!(
+            nnue_format::layerstack_weights::stored_num_buckets(&bytes).unwrap(),
+            64
+        );
+        let weights = LayerStackWeights::load_quantised(
+            &mut &bytes[..],
+            train_spec().without_ft_factorize(),
+            FT_OUT,
+            L1,
+            L2,
+            64,
+        )
+        .unwrap();
+        assert_eq!(
+            weights.bucket_spec.unwrap().to_string(),
+            mode.trim_start_matches("spec:")
+        );
+        assert_eq!(weights.l3_b[63], 0.5);
+    }
+
+    #[test]
     fn reference_comparison_counts_changed_elements() {
         let a = temp_path("ref-a.ckpt");
         let b = temp_path("ref-b.ckpt");
-        write_ckpt(&a, 20, TOPO, pattern(1.0));
-        write_ckpt(&b, 40, TOPO, pattern(1.0));
+        for (path, superbatch) in [(&a, 20), (&b, 40)] {
+            write_ckpt_versioned(
+                path,
+                11,
+                train_spec(),
+                superbatch,
+                TOPO,
+                "spec:ownking:2",
+                pattern(1.0),
+            );
+        }
         let first = temp_path("ref-first.bin");
         let avg = temp_path("ref-avg.bin");
         for p in [&first, &avg] {
@@ -317,6 +401,44 @@ mod tests {
                 .enumerate()
                 .all(|(i, l)| i == 6 || l.contains("changed 0/"))
         );
+    }
+
+    #[test]
+    fn reference_comparison_accepts_nets_without_bucket_spec() {
+        let a = temp_path("ref-plain-a.ckpt");
+        let b = temp_path("ref-plain-b.ckpt");
+        write_ckpt(&a, 20, TOPO, pattern(1.0));
+        write_ckpt(&b, 40, TOPO, pattern(1.0));
+        let first = temp_path("ref-plain-first.bin");
+        let avg = temp_path("ref-plain-avg.bin");
+        for p in [&first, &avg] {
+            let _ = fs::remove_file(p);
+        }
+        run(&args(vec![a.clone()], first.clone())).unwrap();
+        let mut both = args(vec![a, b], avg);
+        both.reference = Some(first);
+        run(&both).unwrap();
+    }
+
+    #[test]
+    fn reference_comparison_rejects_different_bucket_routing() {
+        let topology = [FT_OUT as u64, L1 as u64, L2 as u64, 3];
+        let checkpoint = temp_path("reference-ownking.ckpt");
+        let other = temp_path("reference-oppking.ckpt");
+        let reference = temp_path("reference-oppking.bin");
+        for (path, mode) in [
+            (&checkpoint, "spec:ownking:2/3"),
+            (&other, "spec:oppking:2/3"),
+        ] {
+            write_ckpt_versioned(path, 11, train_spec(), 20, topology, mode, pattern(1.0));
+        }
+        run(&args(vec![other], reference.clone())).unwrap();
+        let mut comparison = args(vec![checkpoint], temp_path("reference-ownking.bin"));
+        comparison.reference = Some(reference);
+        let error = run(&comparison).unwrap_err().to_string();
+        assert!(error.contains("bucket spec mismatch"), "{error}");
+        assert!(error.contains("expected ls_bucket=ownking:2/3"), "{error}");
+        assert!(error.contains("found ls_bucket=oppking:2/3"), "{error}");
     }
 
     fn raw_ckpt_group_len(g: usize) -> usize {

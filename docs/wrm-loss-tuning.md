@@ -66,6 +66,18 @@ it is pure WDL.
 
 With `--wdl-ignore-draws`, positions whose WDL label is `0.5` use the teacher-score target.
 
+The WRM loss supports the same [training-only WDL lambda jitter](training-schedule.md#training-jitter).
+
+`--tree-sample-eval-only` trains PSV positions marked by padding bit 1 (byte 39)
+on the score term only (WDL weight 0), regardless of the WDL schedule. It requires
+`--data` in PSV format. Bit 0 retains its independent dual-label gate meaning.
+Records with padding bits other than bit 0 and bit 1 are rejected. Marked positions
+are rejected in external `--test-data` and `--test-tail-positions`.
+With this flag, `--tree-sample-accept F` keeps marked positions from any teacher
+with probability F (from 0 to 1, default 1). Marked positions bypass
+`--keep-rate`, `--min-ply`, `--ply-keep-curve`, `--bucket-keep-rates`, and
+`--mix-keep-rate`.
+
 ## Generalized loss form (pow_exp / asymmetry / weight boost)
 
 By default the WRM loss is the plain squared error `mean((qf - target)^2)`. Four

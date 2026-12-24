@@ -52,6 +52,7 @@ fn make_trainer(
         FT_OUT_TEST,
         DEFAULT_L1_OUT,
         DEFAULT_L2_OUT,
+        nnue_format::LayerStackHead::SplitSkip,
         DEFAULT_NUM_BUCKETS,
         nnue_train::dataloader::BucketMode::ProgressKpAbs,
         PrecisionFlags::default(),
@@ -101,29 +102,35 @@ fn ft_fold_virtual_cpu_matches_export_coalesce() {
     // silent drift) を能動検出する。GPU kernel 側は gpu_cpu_equivalence_tests
     // が CPU reference へ照合済みなので、この 1 本で 4 実装が鎖で繋がる。
     // どちらも 1 要素 1 加算で演算列が同一なので比較は bit 一致 (GPU 不要)。
-    let spec = FeatureSet::HalfKaHmMerged.spec().with_ft_factorize();
-    let ft_out = 4;
-    let train_n = spec.train_ft_in() * ft_out;
-    let w: Vec<f32> = (0..train_n)
-        .map(|i| ((i * 31 % 197) as f32 - 98.0) * 0.011)
-        .collect();
+    // base の後ろに仮想行を持たない実行がある feature set も同じ経路を通る。
+    for feature_set in [
+        FeatureSet::HalfKaHmMerged,
+        FeatureSet::HalfKpKingSafetyDistinguishGolds,
+    ] {
+        let spec = feature_set.spec().with_ft_factorize();
+        let ft_out = 4;
+        let train_n = spec.train_ft_in() * ft_out;
+        let w: Vec<f32> = (0..train_n)
+            .map(|i| ((i * 31 % 197) as f32 - 98.0) * 0.011)
+            .collect();
 
-    let mut comb = vec![0.0_f32; spec.ft_in() * ft_out];
-    gpu_kernels::sparse::ft_factorize::ft_fold_virtual_cpu(
-        &w,
-        &mut comb,
-        FtFactorizeLayout {
-            base_ft_in: spec.base_ft_in(),
-            ft_in: spec.ft_in(),
-            ft_out,
-            piece_inputs: spec.piece_inputs(),
-            nb: 1,
-            mode: FT_FACTORIZE_BASE,
-            threat_pair_starts: &[],
-        },
-    );
-    let coalesced = nnue_format::layerstack_weights::coalesce_ft_factorized(&spec, ft_out, &w);
-    assert_eq!(comb, coalesced);
+        let mut comb = vec![0.0_f32; spec.ft_in() * ft_out];
+        gpu_kernels::sparse::ft_factorize::ft_fold_virtual_cpu(
+            &w,
+            &mut comb,
+            FtFactorizeLayout {
+                base_ft_in: spec.base_ft_in(),
+                ft_in: spec.ft_in(),
+                ft_out,
+                piece_inputs: spec.piece_inputs(),
+                nb: 1,
+                mode: FT_FACTORIZE_BASE,
+                threat_pair_starts: &[],
+            },
+        );
+        let coalesced = nnue_format::layerstack_weights::coalesce_ft_factorized(&spec, ft_out, &w);
+        assert_eq!(comb, coalesced, "{}", feature_set.canonical_name());
+    }
 }
 
 #[test]
@@ -413,6 +420,7 @@ fn make_trainer_psqt_init(
         FT_OUT_TEST,
         DEFAULT_L1_OUT,
         DEFAULT_L2_OUT,
+        nnue_format::LayerStackHead::SplitSkip,
         DEFAULT_NUM_BUCKETS,
         nnue_train::dataloader::BucketMode::ProgressKpAbs,
         PrecisionFlags::default(),

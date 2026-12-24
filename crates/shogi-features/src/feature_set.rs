@@ -11,16 +11,28 @@
 //! 2 軸は作用対象が異なる: 軸 2 はマス座標 (玉マス→bucket、盤駒マス→筋ミラー)、
 //! 軸 1 は玉 BonaPiece の plane base に作用する。両者は干渉しない。
 //!
-//! 2 軸は crate 内部の表現で、公開するのは [`FeatureSet`] の 5 variant のみ。
+//! 2 軸は crate 内部の表現で、公開するのは [`FeatureSet`] の variant のみ。
 //! 無効な軸の組み合わせは公開 enum として表現できない。[`FeatureSetSpec`] が
 //! 公開 enum と内部 2 軸・次元・hash を結ぶ単一の真実源で、生成は
 //! [`FeatureSet::spec`] 経由のみ。
+//!
+//! 2 軸で決まる特徴 (base) の直後に、別の特徴の行を連結する feature set がある。玉の周囲の
+//! 特徴 ([`crate::king_safety`]) は [`FeatureSet`] の variant が、Threat は
+//! [`FeatureSetSpec::with_threat_profile`] が連結する。
 
-use shogi_format::bona_piece::{E_KING, F_KING, FE_HAND_END, FE_OLD_END};
+use std::ops::Range;
+
+use shogi_format::bona_piece::{
+    E_KING, F_KING, FE_DISTINGUISH_GOLDS_END, FE_HAND_END, FE_OLD_END, PIECE_BASE,
+    PIECE_BASE_DISTINGUISH_GOLDS,
+};
 use shogi_format::types::{Color, HAND_PIECE_TYPES, Square};
 use shogi_format::{BonaPiece, PackedSfenValue, ShogiBoard};
 
 use crate::effect_bucket::{EffectBucketAttackCounts, EffectBucketConfig};
+use crate::king_safety::{
+    KING_SAFETY_DIMENSIONS, KING_SAFETY_MAX_ACTIVE, king_safety_indices, wall_index_ranges,
+};
 use crate::threat::{THREAT_MAX_ACTIVE, ThreatIndexer};
 use crate::threat_exclusion::ThreatProfile;
 
@@ -53,7 +65,7 @@ pub(crate) enum KingSquareMode {
 // 公開 feature set
 // =============================================================================
 
-/// 公開 feature set。内部の 2 軸組み合わせのうち正式サポートする 5 cell。
+/// 公開 feature set。
 #[allow(clippy::enum_variant_names)]
 // 全 variant が HalfKP/HalfKA 系列。`Half` は
 // Stockfish 由来の確立した語で、prefix を削ると feature set 名として不明瞭になる。
@@ -69,16 +81,20 @@ pub enum FeatureSet {
     HalfKaHmSplit,
     /// 両玉を 1 plane へ畳む・半面ミラー。
     HalfKaHmMerged,
+    /// 金と成り小駒を区別する HalfKP に、玉の周囲 24 マスの特徴 ([`crate::king_safety`]) を
+    /// 連結したもの。
+    HalfKpKingSafetyDistinguishGolds,
 }
 
 impl FeatureSet {
     /// 全公開 feature set。
-    pub const ALL: [FeatureSet; 5] = [
+    pub const ALL: [FeatureSet; 6] = [
         FeatureSet::HalfKp,
         FeatureSet::HalfKaSplit,
         FeatureSet::HalfKaMerged,
         FeatureSet::HalfKaHmSplit,
         FeatureSet::HalfKaHmMerged,
+        FeatureSet::HalfKpKingSafetyDistinguishGolds,
     ];
 
     /// CLI / artifact header が扱う flat な canonical 名。
@@ -89,6 +105,7 @@ impl FeatureSet {
             FeatureSet::HalfKaMerged => "halfka-merged",
             FeatureSet::HalfKaHmSplit => "halfka-hm-split",
             FeatureSet::HalfKaHmMerged => "halfka-hm-merged",
+            FeatureSet::HalfKpKingSafetyDistinguishGolds => "halfkp-kingsafety-distinguishgolds",
         }
     }
 
@@ -117,7 +134,15 @@ impl FeatureSet {
                 ft_factorize: false,
                 ft_factorize_mode: FtFactorizeMode::Base,
                 threat_profile: None,
+                threat_width: None,
+                packed_full_threat: false,
+                #[cfg(feature = "king-features")]
+                pinned_pieces: false,
+                threat_defended: false,
                 effect_bucket_config: None,
+                threat_square_factorize: false,
+                king_region_factorize: false,
+                king_relative: false,
             },
             FeatureSet::HalfKaSplit => FeatureSetSpec {
                 feature_set: self,
@@ -131,7 +156,15 @@ impl FeatureSet {
                 ft_factorize: false,
                 ft_factorize_mode: FtFactorizeMode::Base,
                 threat_profile: None,
+                threat_width: None,
+                packed_full_threat: false,
+                #[cfg(feature = "king-features")]
+                pinned_pieces: false,
+                threat_defended: false,
                 effect_bucket_config: None,
+                threat_square_factorize: false,
+                king_region_factorize: false,
+                king_relative: false,
             },
             FeatureSet::HalfKaMerged => FeatureSetSpec {
                 feature_set: self,
@@ -145,7 +178,15 @@ impl FeatureSet {
                 ft_factorize: false,
                 ft_factorize_mode: FtFactorizeMode::Base,
                 threat_profile: None,
+                threat_width: None,
+                packed_full_threat: false,
+                #[cfg(feature = "king-features")]
+                pinned_pieces: false,
+                threat_defended: false,
                 effect_bucket_config: None,
+                threat_square_factorize: false,
+                king_region_factorize: false,
+                king_relative: false,
             },
             FeatureSet::HalfKaHmSplit => FeatureSetSpec {
                 feature_set: self,
@@ -159,7 +200,15 @@ impl FeatureSet {
                 ft_factorize: false,
                 ft_factorize_mode: FtFactorizeMode::Base,
                 threat_profile: None,
+                threat_width: None,
+                packed_full_threat: false,
+                #[cfg(feature = "king-features")]
+                pinned_pieces: false,
+                threat_defended: false,
                 effect_bucket_config: None,
+                threat_square_factorize: false,
+                king_region_factorize: false,
+                king_relative: false,
             },
             FeatureSet::HalfKaHmMerged => FeatureSetSpec {
                 feature_set: self,
@@ -173,7 +222,38 @@ impl FeatureSet {
                 ft_factorize: false,
                 ft_factorize_mode: FtFactorizeMode::Base,
                 threat_profile: None,
+                threat_width: None,
+                packed_full_threat: false,
+                #[cfg(feature = "king-features")]
+                pinned_pieces: false,
+                threat_defended: false,
                 effect_bucket_config: None,
+                threat_square_factorize: false,
+                king_region_factorize: false,
+                king_relative: false,
+            },
+            FeatureSet::HalfKpKingSafetyDistinguishGolds => FeatureSetSpec {
+                feature_set: self,
+                king_encoding: KingEncoding::NoKing,
+                king_square_mode: KingSquareMode::Direct,
+                king_buckets: 81,
+                piece_inputs: FE_DISTINGUISH_GOLDS_END,
+                max_active: MAX_ACTIVE_NO_KING + KING_SAFETY_MAX_ACTIVE,
+                feature_hash: FEATURE_HASH_HALFKP_KING_SAFETY,
+                // `(Friend)` を補うと YaneuraOu の `FeatureSet` が返す特徴名になる。
+                arch_feature_name: "HalfKP(Friend)+KingSafety_DistinguishGolds",
+                ft_factorize: false,
+                ft_factorize_mode: FtFactorizeMode::Base,
+                threat_profile: None,
+                threat_width: None,
+                packed_full_threat: false,
+                #[cfg(feature = "king-features")]
+                pinned_pieces: false,
+                threat_defended: false,
+                effect_bucket_config: None,
+                threat_square_factorize: false,
+                king_region_factorize: false,
+                king_relative: false,
             },
         }
     }
@@ -195,14 +275,21 @@ const MAX_ACTIVE_NO_KING: usize = 38;
 /// 玉を含めるときの最大 active 特徴数 (合法局面の駒総数)。
 const MAX_ACTIVE_WITH_KING: usize = 40;
 
-// 参照実装あり 3 cell の feature hash は nnue-pytorch 系の固定値。
+// 参照実装がある feature set の hash は nnue-pytorch 系の固定値。
 /// halfkp の feature hash。
 const FEATURE_HASH_HALFKP: u32 = 0x5D69_D5B8;
 /// halfka-split の feature hash。
 const FEATURE_HASH_HALFKA_SPLIT: u32 = 0x5F13_4CB8;
 /// halfka-hm-merged の feature hash。
 const FEATURE_HASH_HALFKA_HM_MERGED: u32 = 0x7F13_4CB8;
-// 参照実装なし 2 cell は canonical 名の FNV-1a 32bit hash を feature 定数とする。
+/// halfkp-kingsafety-distinguishgolds の feature hash。YaneuraOu の `FeatureSet` が 2 つの特徴の
+/// hash を `head ^ (tail << 1) ^ (tail >> 31)` で合成した値で、`tail` は
+/// `KingSafety_DistinguishGolds(Friend)` の hash。
+const FEATURE_HASH_HALFKP_KING_SAFETY: u32 = {
+    let tail = 0x596B_2374_u32;
+    FEATURE_HASH_HALFKP ^ (tail << 1) ^ (tail >> 31)
+};
+// 参照実装が無い 2 つは canonical 名の FNV-1a 32bit hash を feature 定数とする。
 // 外部エンジン互換は元々非対象なので reproducible で衝突しない値であれば良い。
 /// `halfka-merged` の feature 定数。
 const FEATURE_HASH_HALFKA_MERGED: u32 = fnv1a32("halfka-merged");
@@ -251,6 +338,10 @@ const fn effect_bucket_config_hash(config: EffectBucketConfig) -> u32 {
     }
 }
 
+/// 特徴の組のうち、その視点に対応する特徴が無い側に入れる値。`i32` に変換すると、sparse index の
+/// 空き slot を表す `-1` になる。
+pub const NO_FEATURE: usize = usize::MAX;
+
 // =============================================================================
 // FeatureSetSpec — feature 軸の単一の真実源
 // =============================================================================
@@ -288,9 +379,21 @@ pub struct FeatureSetSpec {
     /// factorizer とは併用可 (fold/reduce/coalesce が threat pair ごとの仮想行を
     /// 追加で配線する)。PSQT との併用のみ CLI が hard-error にする。
     threat_profile: Option<ThreatProfile>,
+    threat_width: Option<usize>,
+    /// Keeps full-width Threat rows in the packed row layout (see `packed_threat`).
+    packed_full_threat: bool,
+    threat_defended: bool,
+    #[cfg(feature = "king-features")]
+    pinned_pieces: bool,
     /// effect bucket で base index 全体を書き換える config。`None` で base と
     /// bit-identical。threat とは同時に使わない。
     effect_bucket_config: Option<EffectBucketConfig>,
+    /// Training-only shared Threat rows per (pair, from square), (pair, to square) and
+    /// (pair, relative offset), appended after the threat-pair virtual rows. Requires the
+    /// FT factorizer and a Threat profile; the exported artifact is unchanged.
+    threat_square_factorize: bool,
+    king_region_factorize: bool,
+    king_relative: bool,
 }
 
 /// FT factorizer の仮想行と実特徴の対応。
@@ -326,6 +429,43 @@ impl FeatureSetSpec {
         self.king_buckets * self.piece_inputs
     }
 
+    const fn has_king_safety(&self) -> bool {
+        matches!(
+            self.feature_set,
+            FeatureSet::HalfKpKingSafetyDistinguishGolds
+        )
+    }
+
+    /// base の直後に連結する、玉の周囲の特徴の次元数 (持たない feature set では 0)。
+    pub const fn king_safety_dims(&self) -> usize {
+        if self.has_king_safety() {
+            KING_SAFETY_DIMENSIONS
+        } else {
+            0
+        }
+    }
+
+    /// 玉の周囲の特徴のうち、盤外を表すために空けてある行。active にならないので、重みを 0 に
+    /// しておけば学習後も 0 のまま残る ([`wall_index_ranges`])。
+    pub fn king_safety_wall_rows(&self) -> impl Iterator<Item = Range<usize>> + use<> {
+        let base = self.base_ft_in();
+        let present = self.has_king_safety();
+        wall_index_ranges()
+            .filter(move |_| present)
+            .map(move |range| base + range.start..base + range.end)
+    }
+
+    /// Threat 以外の実行を、評価関数ファイルに書く順に並べた行の範囲。
+    ///
+    /// YaneuraOu の `FeatureSet<HalfKP, KingSafety>` は後ろの特徴から順に index を割り当てる
+    /// ため、玉の周囲の行を HalfKP の行より先に書く。玉の周囲の特徴を持たない feature set では
+    /// 1 つ目の範囲が空になる。
+    pub const fn ft_file_rows(&self) -> [Range<usize>; 2] {
+        let end = self.ft_in() - self.threat_dims();
+        let king_safety = end - self.king_safety_dims();
+        [king_safety..end, 0..king_safety]
+    }
+
     /// 連結 threat profile (無効時 `None`)。
     pub const fn threat_profile(&self) -> Option<ThreatProfile> {
         self.threat_profile
@@ -336,23 +476,140 @@ impl FeatureSetSpec {
         self.effect_bucket_config
     }
 
+    pub const fn threat_defended(&self) -> bool {
+        self.threat_defended
+    }
+
+    /// Split CrossSide rows by whether the target is defended.
+    pub const fn with_threat_defended(self) -> Self {
+        assert!(matches!(
+            self.threat_profile,
+            Some(ThreatProfile::CrossSide)
+        ));
+        Self {
+            threat_defended: true,
+            ..self
+        }
+    }
+
+    /// Append two board-sized blocks of absolute pin squares.
+    #[cfg(feature = "king-features")]
+    pub const fn with_pinned_pieces(mut self) -> Self {
+        assert!(matches!(self.threat_profile, Some(ThreatProfile::Full)));
+        self.pinned_pieces = true;
+        self
+    }
+
+    /// Whether this feature set contains absolute pin squares.
+    pub const fn pinned_pieces(&self) -> bool {
+        #[cfg(feature = "king-features")]
+        return self.pinned_pieces;
+        #[cfg(not(feature = "king-features"))]
+        false
+    }
+
+    const fn pin_groups(&self) -> usize {
+        self.pinned_pieces() as usize * 2
+    }
+
+    const fn threat_variants(&self) -> usize {
+        1 + self.threat_defended as usize
+    }
+
     /// 連結 threat 次元数 (threat 無効時 0)。
     pub const fn threat_dims(&self) -> usize {
         match self.threat_profile {
-            Some(p) => crate::threat::threat_dimensions_of(p),
+            Some(p) => {
+                let dims = crate::threat::threat_dimensions_of(p) * self.threat_variants();
+                dims + self.pin_groups() * 81
+            }
             None => 0,
         }
     }
 
-    /// 総入力次元 `ft_in`。effect bucket は base index を bucket 数倍に展開し、threat は
-    /// base の直後に sparse row を連結する。
+    /// Threat row width; absence uses the full feature-transform width.
+    pub const fn threat_width(&self, ft_out: usize) -> usize {
+        match self.threat_width {
+            Some(width) => width,
+            None => ft_out,
+        }
+    }
+
+    /// Whether training uses the packed Threat path: piece and Threat rows as separate blocks,
+    /// with Threat column `j` added to `j` or `ft_out / 2 + j - width / 2`. The mapping is the
+    /// identity at full width, so weights and files are the same as on the unpacked path.
+    pub const fn packed_threat(&self, ft_out: usize) -> bool {
+        self.packed_full_threat || self.threat_width(ft_out) != ft_out
+    }
+
+    /// Use the packed Threat path at full width too.
+    pub const fn with_packed_threat(self) -> Self {
+        assert!(
+            self.threat_profile.is_some(),
+            "packed Threat rows require a Threat profile"
+        );
+        Self {
+            packed_full_threat: true,
+            ..self
+        }
+    }
+
+    /// Set a compact Threat row width. The caller validates it against FT output width.
+    pub fn with_threat_width(self, width: usize) -> Self {
+        assert!(
+            self.threat_profile.is_some(),
+            "Threat width requires a Threat profile"
+        );
+        assert!(
+            width > 0 && width.is_multiple_of(2),
+            "Threat width must be positive and even"
+        );
+        Self {
+            threat_width: Some(width),
+            ..self
+        }
+    }
+
+    /// Number of real FT weight elements, with compact Threat rows.
+    pub const fn ft_weight_len(&self, ft_out: usize) -> usize {
+        (self.ft_in() - self.threat_dims()) * ft_out
+            + self.threat_dims() * self.threat_width(ft_out)
+    }
+
+    /// Number of trainable FT elements, including factorizer rows.
+    pub const fn train_ft_weight_len(&self, ft_out: usize) -> usize {
+        if !self.ft_factorize {
+            return self.ft_weight_len(ft_out);
+        }
+        let pairs = self.threat_factorize_pair_count();
+        self.ft_weight_len(ft_out)
+            + (self.ft_factorize_virtual_rows() - pairs) * ft_out
+            + (pairs + self.threat_square_factor_rows()) * self.threat_width(ft_out)
+            + self.king_region_factor_rows() * ft_out
+    }
+
+    /// Offset and width of a real feature row in the packed FT matrix.
+    pub const fn ft_row_layout(&self, feature: usize, ft_out: usize) -> (usize, usize) {
+        let base = self.ft_in() - self.threat_dims();
+        if feature < base {
+            (feature * ft_out, ft_out)
+        } else {
+            (
+                base * ft_out + (feature - base) * self.threat_width(ft_out),
+                self.threat_width(ft_out),
+            )
+        }
+    }
+
+    /// 総入力次元 `ft_in`。effect bucket は base index を bucket 数倍に展開し、玉の周囲の特徴と
+    /// threat は base の直後に sparse row を連結する (両者は同時に使わない)。
     pub const fn ft_in(&self) -> usize {
         match self.effect_bucket_config {
             Some(cfg) => {
                 debug_assert!(self.threat_profile.is_none());
                 self.base_ft_in() * cfg.nb
             }
-            None => self.base_ft_in() + self.threat_dims(),
+            None => self.base_ft_in() + self.king_safety_dims() + self.threat_dims(),
         }
     }
 
@@ -361,7 +618,7 @@ impl FeatureSetSpec {
     pub const fn max_active(&self) -> usize {
         match (self.effect_bucket_config, self.threat_profile) {
             (Some(_), _) => self.max_active,
-            (None, Some(_)) => self.max_active + THREAT_MAX_ACTIVE,
+            (None, Some(_)) => self.max_active + THREAT_MAX_ACTIVE + self.pin_groups() * 8,
             (None, None) => self.max_active,
         }
     }
@@ -398,6 +655,104 @@ impl FeatureSetSpec {
         }
     }
 
+    /// Drop the training-only FT factorizer while preserving the real feature layout.
+    pub const fn without_ft_factorize(self) -> Self {
+        Self {
+            ft_factorize: false,
+            ft_factorize_mode: FtFactorizeMode::Base,
+            threat_square_factorize: false,
+            king_region_factorize: false,
+            king_relative: false,
+            ..self
+        }
+    }
+
+    /// Add the Threat square factors (see `threat_square_factor_rows`). The caller
+    /// validates that the FT factorizer and a Threat profile are enabled.
+    pub const fn with_threat_square_factorize(self) -> Self {
+        assert!(
+            self.ft_factorize && self.threat_profile.is_some(),
+            "Threat square factors require the FT factorizer and a Threat profile"
+        );
+        Self {
+            threat_square_factorize: true,
+            ..self
+        }
+    }
+
+    pub const fn threat_square_factorize(&self) -> bool {
+        self.threat_square_factorize
+    }
+
+    /// Number of Threat square factor rows (`from + to + relative` groups of
+    /// `threat::ThreatSquareFactors`), or 0 when disabled.
+    pub const fn threat_square_factor_rows(&self) -> usize {
+        if !self.ft_factorize || !self.threat_square_factorize {
+            return 0;
+        }
+        match self.threat_profile {
+            Some(ThreatProfile::Full) | Some(ThreatProfile::FullSymDedup) => 24_948 * 2 + 5_688,
+            Some(ThreatProfile::SameClass) => 22_176 * 2 + 5_056,
+            Some(ThreatProfile::SameClassMajorPawn) => 20_880 * 2 + 4_512,
+            Some(ThreatProfile::StepAttacker) => 10_692 * 2 + 504,
+            Some(ThreatProfile::CrossSide) => (11_088 * 2 + 2_528) * self.threat_variants(),
+            None => 0,
+        }
+    }
+
+    /// Add the two training-only piece row groups for HalfKA_hm-merged.
+    pub fn with_king_region_factorize(self) -> Self {
+        assert!(self.ft_factorize && self.feature_set == FeatureSet::HalfKaHmMerged);
+        Self {
+            king_region_factorize: true,
+            king_relative: false,
+            ..self
+        }
+    }
+
+    /// 各視点で玉から同じ相対位置にある盤上駒の行を共有する。
+    pub fn with_king_relative_factorize(self) -> Self {
+        Self {
+            king_relative: true,
+            ..self.with_king_region_factorize()
+        }
+    }
+
+    pub const fn king_relative_factorize(&self) -> bool {
+        self.king_relative
+    }
+
+    pub const fn king_region_factorize(&self) -> bool {
+        self.king_region_factorize
+    }
+
+    pub const fn king_region_factor_rows(&self) -> usize {
+        if self.king_relative {
+            (PIECE_INPUTS_MERGED - FE_HAND_END) / 81 * 13 * 17
+        } else if self.king_region_factorize {
+            2 * self.piece_inputs
+        } else {
+            0
+        }
+    }
+
+    /// Group ordinal within the appended king-region rows.
+    pub fn king_region_factor_partner(&self, real_row: usize) -> Option<usize> {
+        if !self.king_region_factorize || real_row >= self.base_ft_in() {
+            return None;
+        }
+        if self.king_relative {
+            // Half-mirror 後の玉は 0..=4 筋。駒との筋差は -4..=8、段差は -8..=8。
+            let king = real_row / self.piece_inputs;
+            let piece = (real_row % self.piece_inputs).checked_sub(FE_HAND_END)?;
+            let file = piece % 81 / 9 + 4 - king / 9;
+            let rank = piece % 9 + 8 - king % 9;
+            return Some((piece / 81 * 13 + file) * 17 + rank);
+        }
+        let rank = (real_row / self.piece_inputs) % 9;
+        (rank < 6).then(|| (rank / 3) * self.piece_inputs + real_row % self.piece_inputs)
+    }
+
     /// Threat profile を連結した spec を返す (modifier 適用の唯一の経路)。
     ///
     /// `ft_factorize` とは違い base 次元を拡張する: `ft_in` / `max_active` /
@@ -409,8 +764,15 @@ impl FeatureSetSpec {
         if self.effect_bucket_config.is_some() {
             panic!("effect bucket feature sets cannot use threat profiles");
         }
+        assert!(
+            !self.has_king_safety(),
+            "king safety feature sets cannot use threat profiles"
+        );
         FeatureSetSpec {
             threat_profile: Some(profile),
+            #[cfg(feature = "king-features")]
+            pinned_pieces: profile == ThreatProfile::Full && self.pinned_pieces,
+            threat_defended: self.threat_defended && profile == ThreatProfile::CrossSide,
             ..self
         }
     }
@@ -420,6 +782,10 @@ impl FeatureSetSpec {
         if self.threat_profile.is_some() {
             panic!("effect bucket feature sets cannot use threat profiles");
         }
+        assert!(
+            !self.has_king_safety(),
+            "king safety feature sets cannot use effect buckets"
+        );
         let ft_factorize_mode = if self.ft_factorize {
             FtFactorizeMode::PoolEffectBuckets
         } else {
@@ -462,11 +828,13 @@ impl FeatureSetSpec {
     /// Threat profile に残る pair 数。virtual threat-pair rows の行数に使う。
     pub const fn threat_factorize_pair_count(&self) -> usize {
         match self.threat_profile {
-            Some(ThreatProfile::Full) | Some(ThreatProfile::FullSymDedup) => 324,
+            Some(ThreatProfile::Full) | Some(ThreatProfile::FullSymDedup) => {
+                324 + self.pin_groups()
+            }
             Some(ThreatProfile::SameClass) => 288,
             Some(ThreatProfile::SameClassMajorPawn) => 272,
             Some(ThreatProfile::StepAttacker) => 144,
-            Some(ThreatProfile::CrossSide) => 144,
+            Some(ThreatProfile::CrossSide) => 144 * self.threat_variants(),
             None => 0,
         }
     }
@@ -476,19 +844,33 @@ impl FeatureSetSpec {
     /// 返り値は threat block 内 offset の prefix table で、pair ordinal `p` の範囲は
     /// `[starts[p], starts[p + 1])`。factorizer 無効または threat 無効なら空。
     pub fn threat_factorize_pair_starts(&self) -> Vec<usize> {
-        let Some(profile) = self.threat_profile else {
-            return Vec::new();
-        };
-        if !self.ft_factorize {
+        if !self.ft_factorize || self.threat_profile.is_none() {
             return Vec::new();
         }
         let mut starts = Vec::with_capacity(self.threat_factorize_pair_count() + 1);
         starts.push(0);
-        crate::threat::for_each_threat_pair_range(profile, |_, _, _, _, base, width| {
+        self.for_each_threat_pair_range(|_, _, _, _, base, width| {
             debug_assert_eq!(starts.last().copied(), Some(base));
             starts.push(base + width);
         });
+        for _ in 0..self.pin_groups() {
+            starts.push(starts.last().unwrap() + 81);
+        }
         starts
+    }
+
+    pub fn for_each_threat_pair_range(
+        &self,
+        mut f: impl FnMut(usize, crate::ThreatClass, usize, crate::ThreatClass, usize, usize),
+    ) {
+        if let Some(profile) = self.threat_profile {
+            let dims = crate::threat::threat_dimensions_of(profile);
+            for variant in 0..self.threat_variants() {
+                crate::threat::for_each_threat_pair_range(profile, |a, ac, d, dc, base, width| {
+                    f(a, ac, d, dc, variant * dims + base, width);
+                });
+            }
+        }
     }
 
     /// 学習時の FT weight 行数。factorizer 有効時は mode ごとの virtual piece-input rows
@@ -497,7 +879,10 @@ impl FeatureSetSpec {
     /// まま — 仮想行は trainer の dense kernel 経由でのみ読み書きされる。
     pub const fn train_ft_in(&self) -> usize {
         if self.ft_factorize {
-            self.ft_in() + self.ft_factorize_virtual_rows()
+            self.ft_in()
+                + self.ft_factorize_virtual_rows()
+                + self.threat_square_factor_rows()
+                + self.king_region_factor_rows()
         } else {
             self.ft_in()
         }
@@ -510,7 +895,18 @@ impl FeatureSetSpec {
     pub const fn feature_hash(&self) -> u32 {
         match (self.effect_bucket_config, self.threat_profile) {
             (Some(cfg), _) => self.feature_hash ^ effect_bucket_config_hash(cfg),
-            (None, Some(p)) => self.feature_hash ^ threat_profile_hash(p),
+            (None, Some(p)) => {
+                let hash = self.feature_hash ^ threat_profile_hash(p);
+                #[cfg(feature = "king-features")]
+                if self.pinned_pieces {
+                    return hash ^ fnv1a32("king-features") ^ 1;
+                }
+                if self.threat_defended {
+                    hash ^ fnv1a32("threat-defended")
+                } else {
+                    hash
+                }
+            }
             (None, None) => self.feature_hash,
         }
     }
@@ -530,6 +926,15 @@ impl FeatureSetSpec {
         !matches!(self.king_encoding, KingEncoding::NoKing)
     }
 
+    /// 盤上駒の BonaPiece を引く、駒種ごとのベースオフセット表。
+    const fn piece_base(&self) -> &'static [[u16; 2]; 15] {
+        if self.has_king_safety() {
+            &PIECE_BASE_DISTINGUISH_GOLDS
+        } else {
+            &PIECE_BASE
+        }
+    }
+
     /// 敵玉 BonaPiece を自玉 plane へ畳むか (軸 1 が `MergedPlane`)。
     const fn folds_enemy_king(&self) -> bool {
         matches!(self.king_encoding, KingEncoding::MergedPlane)
@@ -546,7 +951,8 @@ impl FeatureSetSpec {
 
     /// decode 済み [`ShogiBoard`] から特徴インデックスを列挙する。
     ///
-    /// 各駒について `(stm_idx, nstm_idx)` の 2 視点ペアを `f` に渡す。
+    /// 各駒について `(stm_idx, nstm_idx)` の 2 視点ペアを `f` に渡す。玉の周囲の特徴は視点ごとに
+    /// active 数が異なるため、足りない側には [`NO_FEATURE`] を渡す。
     /// 玉位置が無効な局面 (片玉 / 詰将棋データ) は何も emit しない。
     ///
     /// dataloader は 1 局面につき `decode` を 1 回だけ呼び、得た `ShogiBoard` を
@@ -576,9 +982,10 @@ impl FeatureSetSpec {
         // 盤上の駒 (玉以外)。`ShogiBoard::for_each_board_piece` が board を 1-pass
         // で `(piece_type, color, ascending square)` 順に供給する (`pieces(color, pt)`
         // を 26 通り loop で呼ぶパターンと emit 順は同一、helper doc 参照)。
+        let piece_base = self.piece_base();
         board.for_each_board_piece(|piece, sq| {
-            let stm_bp = BonaPiece::from_piece_square(piece, sq, stm);
-            let nstm_bp = BonaPiece::from_piece_square(piece, sq, nstm);
+            let stm_bp = BonaPiece::from_piece_square_with(piece_base, piece, sq, stm);
+            let nstm_bp = BonaPiece::from_piece_square_with(piece_base, piece, sq, nstm);
             f(self.index(&stm_ctx, stm_bp), self.index(&nstm_ctx, nstm_bp));
         });
 
@@ -613,17 +1020,12 @@ impl FeatureSetSpec {
             }
         }
 
+        self.for_each_king_safety_index_pair(board, stm, nstm, &mut f);
+
         // Threat 特徴 (profile 有効時のみ)。base の `ft_in` (= `base_ft_in`) 直後に
         // 連結するので offset を足して emit する。
-        if let Some(profile) = self.threat_profile {
-            let base = self.base_ft_in();
-            ThreatIndexer::shared(profile).for_each_active_threat_index_pair(
-                board,
-                stm,
-                nstm,
-                |s, n| f(base + s, base + n),
-            );
-        }
+        let base = self.base_ft_in();
+        self.for_each_threat_index_pair(board, stm, nstm, |s, n| f(base + s, base + n));
     }
 
     /// 特徴インデックスを `Vec<(stm_idx, nstm_idx)>` として収集する。
@@ -637,7 +1039,8 @@ impl FeatureSetSpec {
 
     /// active 特徴 index を `stm_out` / `nstm_out` に直接書込んで件数を返す。
     /// closure 経由 [`map_features_board`] と byte-identical な出力を SIMD store
-    /// と直接 fit する形で取り出す。
+    /// と直接 fit する形で取り出す。片方の視点にだけある特徴では、もう片方に
+    /// `-1` を書く。
     ///
     /// 玉位置が無効な局面 (片玉 / 詰将棋) は 0 を返して何も書込まない。
     ///
@@ -732,12 +1135,13 @@ impl FeatureSetSpec {
             }
         } else {
             // HalfKaHmMerged 以外は SIMD 化対象外、closure で 1 駒ずつ計算。
+            let piece_base = self.piece_base();
             board.for_each_board_piece(|piece, sq| {
                 if count >= cap {
                     return;
                 }
-                let stm_bp = BonaPiece::from_piece_square(piece, sq, stm);
-                let nstm_bp = BonaPiece::from_piece_square(piece, sq, nstm);
+                let stm_bp = BonaPiece::from_piece_square_with(piece_base, piece, sq, stm);
+                let nstm_bp = BonaPiece::from_piece_square_with(piece_base, piece, sq, nstm);
                 stm_out[count] = self.index(&stm_ctx, stm_bp) as i32;
                 nstm_out[count] = self.index(&nstm_ctx, nstm_bp) as i32;
                 count += 1;
@@ -781,30 +1185,73 @@ impl FeatureSetSpec {
             }
         }
 
-        // Threat phase (profile 有効時のみ)。base は合法局面で必ず cap 内に収まる
+        // 玉の周囲の特徴と Threat の phase。base は合法局面で必ず cap 内に収まる
         // (king/hand 含め最大 `base max_active`) ため、ここに来る時点で base 分は
         // 書き込み済。threat edge は `THREAT_MAX_ACTIVE` の見積りを超え得るので、
         // 戻り値は cap で頭打ちにせず **真の総数** を返す: 書き込みは `count < cap`
         // の範囲に限り、超過分は数えるだけにする。caller (dataloader) が
         // `total > max_active` を hard-error 検出するための signal。
         let mut total = count;
-        if let Some(profile) = self.threat_profile {
-            let base = self.base_ft_in();
-            ThreatIndexer::shared(profile).for_each_active_threat_index_pair(
-                board,
-                stm,
-                nstm,
-                |s, n| {
-                    if total < cap {
-                        stm_out[total] = (base + s) as i32;
-                        nstm_out[total] = (base + n) as i32;
-                    }
-                    total += 1;
-                },
-            );
-        }
+        let base = self.base_ft_in();
+        let mut push = |s: usize, n: usize| {
+            if total < cap {
+                stm_out[total] = s as i32;
+                nstm_out[total] = n as i32;
+            }
+            total += 1;
+        };
+        self.for_each_king_safety_index_pair(board, stm, nstm, &mut push);
+        self.for_each_threat_index_pair(board, stm, nstm, |s, n| push(base + s, base + n));
 
         total
+    }
+
+    /// 玉の周囲の特徴を持つ feature set で、その行 index を 2 視点の組で `f` に渡す。active 数が
+    /// 少ない視点の残りは [`NO_FEATURE`] で埋める。
+    #[inline]
+    fn for_each_king_safety_index_pair(
+        &self,
+        board: &ShogiBoard,
+        stm: Color,
+        nstm: Color,
+        f: &mut impl FnMut(usize, usize),
+    ) {
+        if !self.has_king_safety() {
+            return;
+        }
+        let base = self.base_ft_in();
+        let [stm_indices, nstm_indices] = king_safety_indices(board, [stm, nstm]);
+        let (stm_indices, nstm_indices) = (stm_indices.as_slice(), nstm_indices.as_slice());
+        let row = |indices: &[u16], slot: usize| {
+            indices
+                .get(slot)
+                .map_or(NO_FEATURE, |&index| base + usize::from(index))
+        };
+        for slot in 0..stm_indices.len().max(nstm_indices.len()) {
+            f(row(stm_indices, slot), row(nstm_indices, slot));
+        }
+    }
+
+    #[inline]
+    fn for_each_threat_index_pair(
+        &self,
+        board: &ShogiBoard,
+        stm: Color,
+        nstm: Color,
+        f: impl FnMut(usize, usize),
+    ) {
+        if let Some(profile) = self.threat_profile {
+            let indexer = ThreatIndexer::shared(profile);
+            #[cfg(feature = "king-features")]
+            if self.pinned_pieces {
+                return indexer.for_each_pinned_pair(board, stm, nstm, f);
+            }
+            if self.threat_defended {
+                indexer.for_each_defended_index_pair(board, stm, nstm, f);
+            } else {
+                indexer.for_each_active_threat_index_pair(board, stm, nstm, f);
+            }
+        }
     }
 
     /// `perspective_ctx` の crate 内 expose (parity test 用)。
@@ -1026,6 +1473,35 @@ fn king_bonapiece(king_sq: Square, perspective: Color, is_friend: bool) -> BonaP
 mod tests {
     use super::*;
 
+    /// Threat / effect bucket を組み合わせられる feature set。
+    fn extensible_feature_sets() -> impl Iterator<Item = FeatureSet> {
+        FeatureSet::ALL
+            .into_iter()
+            .filter(|fs| fs.spec().king_safety_dims() == 0)
+    }
+
+    #[test]
+    fn relative_rows_are_translation_invariant() {
+        let spec = FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_ft_factorize()
+            .with_king_relative_factorize();
+        let row = |k: usize, p: usize| {
+            spec.king_region_factor_partner(k * spec.piece_inputs + FE_HAND_END + p)
+        };
+        assert_eq!(row(0, 10), row(10, 20));
+        assert_ne!(row(0, 10), row(10, 0));
+        assert_ne!(row(0, 10), row(0, 91));
+        assert_eq!(spec.king_region_factor_partner(1), None);
+        let mut seen = vec![false; spec.king_region_factor_rows()];
+        for i in 0..spec.base_ft_in() {
+            if let Some(r) = spec.king_region_factor_partner(i) {
+                seen[r] = true;
+            }
+        }
+        assert!(seen.into_iter().all(|v| v));
+    }
+
     #[test]
     fn spec_dimensions_match_design_table() {
         // (canonical, king_buckets, piece_inputs, ft_in, max_active)
@@ -1035,14 +1511,21 @@ mod tests {
             ("halfka-merged", 81, 1629, 131_949, 40),
             ("halfka-hm-split", 45, 1710, 76_950, 40),
             ("halfka-hm-merged", 45, 1629, 73_305, 40),
+            ("halfkp-kingsafety-distinguishgolds", 81, 2196, 190_548, 62),
         ];
+        assert_eq!(FeatureSet::ALL.len(), expected.len());
         for (fs, &(name, kb, pi, ft_in, ma)) in FeatureSet::ALL.iter().zip(&expected) {
             let spec = fs.spec();
             assert_eq!(spec.canonical_name(), name);
             assert_eq!(spec.king_buckets(), kb, "{name} king_buckets");
             assert_eq!(spec.piece_inputs(), pi, "{name} piece_inputs");
             assert_eq!(spec.ft_in(), ft_in, "{name} ft_in");
-            assert_eq!(spec.ft_in(), kb * pi, "{name} ft_in == kb * pi");
+            assert_eq!(spec.base_ft_in(), kb * pi, "{name} base_ft_in == kb * pi");
+            assert_eq!(
+                spec.ft_in(),
+                spec.base_ft_in() + spec.king_safety_dims(),
+                "{name} rows after base"
+            );
             assert_eq!(spec.max_active(), ma, "{name} max_active");
         }
     }
@@ -1062,15 +1545,18 @@ mod tests {
     #[test]
     fn feature_hashes_are_pinned_and_distinct() {
         // 各 cell の feature hash を数値で固定する (取り違え / typo 検出)。
-        // halfkp / halfka-split / halfka-hm-merged は nnue-pytorch 系の固定値、
-        // halfka-merged / halfka-hm-split は canonical 名の FNV-1a 32bit hash。
-        let expected: [(FeatureSet, u32); 5] = [
+        // halfkp / halfka-split / halfka-hm-merged と玉の周囲の特徴を連結した halfkp は
+        // nnue-pytorch 系の固定値、halfka-merged / halfka-hm-split は canonical 名の
+        // FNV-1a 32bit hash。
+        let expected: [(FeatureSet, u32); 6] = [
             (FeatureSet::HalfKp, 0x5D69_D5B8),
             (FeatureSet::HalfKaSplit, 0x5F13_4CB8),
             (FeatureSet::HalfKaMerged, 0xACD6_8C97),
             (FeatureSet::HalfKaHmSplit, 0x2A46_AC09),
             (FeatureSet::HalfKaHmMerged, 0x7F13_4CB8),
+            (FeatureSet::HalfKpKingSafetyDistinguishGolds, 0xEFBF_9350),
         ];
+        assert_eq!(expected.map(|(fs, _)| fs), FeatureSet::ALL);
         let mut seen = Vec::new();
         for (fs, hash) in expected {
             assert_eq!(fs.spec().feature_hash(), hash, "{}", fs.canonical_name());
@@ -1078,7 +1564,7 @@ mod tests {
         }
         seen.sort_unstable();
         seen.dedup();
-        assert_eq!(seen.len(), 5, "feature hash が衝突している");
+        assert_eq!(seen.len(), expected.len(), "feature hash が衝突している");
 
         // FNV-1a が canonical 名から決定的に上記の値を導くことを確認する。
         assert_eq!(fnv1a32("halfka-merged"), 0xACD6_8C97);
@@ -1087,7 +1573,7 @@ mod tests {
 
     #[test]
     fn extract_active_features_matches_map_features_board() {
-        // 公開 5 feature set × sample.psv 100 records で
+        // 公開 feature set × sample.psv 100 records で
         // `extract_active_features` と `map_features_board` の sparse index 列が
         // byte-identical であることを確認する。
         use std::path::PathBuf;
@@ -1184,9 +1670,8 @@ mod tests {
                 spec.map_features_board(&board, |s, n| on.push((s, n)));
 
                 assert_eq!(on, real, "{} record {i}", fs.canonical_name());
-                for &(s, n) in &on {
-                    assert!(s < base.ft_in());
-                    assert!(n < base.ft_in());
+                for index in on.iter().flat_map(|&(s, n)| [s, n]) {
+                    assert!(index < base.ft_in() || index == NO_FEATURE);
                 }
 
                 let mut stm_buf = vec![0i32; spec.max_active()];
@@ -1211,7 +1696,12 @@ mod tests {
             (FeatureSet::HalfKaMerged, "HalfKaMerged"),
             (FeatureSet::HalfKaHmSplit, "HalfKaHmSplit"),
             (FeatureSet::HalfKaHmMerged, "HalfKaHmMerged"),
+            (
+                FeatureSet::HalfKpKingSafetyDistinguishGolds,
+                "HalfKP(Friend)+KingSafety_DistinguishGolds",
+            ),
         ];
+        assert_eq!(expected.map(|(fs, _)| fs), FeatureSet::ALL);
         for (fs, name) in expected {
             assert_eq!(fs.spec().arch_feature_name(), name, "{:?}", fs);
         }
@@ -1238,7 +1728,7 @@ mod tests {
     #[test]
     fn threat_off_is_bit_identical_to_base() {
         // `with_threat_profile` を呼ばない spec は base と全 getter 一致。
-        for fs in FeatureSet::ALL {
+        for fs in extensible_feature_sets() {
             let base = fs.spec();
             assert_eq!(base.threat_profile(), None);
             assert_eq!(base.threat_dims(), 0);
@@ -1257,7 +1747,7 @@ mod tests {
             (ThreatProfile::FullSymDedup, 216_720),
             (ThreatProfile::CrossSide, 96_320),
         ];
-        for fs in FeatureSet::ALL {
+        for fs in extensible_feature_sets() {
             let base = fs.spec();
             for (profile, d) in dims {
                 let spec = base.with_threat_profile(profile);
@@ -1274,7 +1764,7 @@ mod tests {
 
     #[test]
     fn threat_factorized_pair_prefix_matches_profile_dimensions() {
-        for fs in FeatureSet::ALL {
+        for fs in extensible_feature_sets() {
             for profile in ALL_PROFILES {
                 let spec = fs.spec().with_threat_profile(profile).with_ft_factorize();
                 let starts = spec.threat_factorize_pair_starts();
@@ -1307,11 +1797,16 @@ mod tests {
 
     #[test]
     fn threat_profile_hashes_keep_all_specs_distinct() {
-        // 全 base(5) × {off + 6 profile} = 35 通りの合成 feature_hash が pairwise
-        // distinct (profile compaction / dedup で row の意味が変わるため load 時に
-        // 弾ける。FullSymDedup は dims が Full と同一なので特に hash で判別する)。
-        let mut seen = Vec::new();
-        for fs in FeatureSet::ALL {
+        // Threat を連結できる base(5) × {off + 6 profile} の 35 通りと、連結できない feature
+        // set 1 つの feature_hash が pairwise distinct (profile compaction / dedup で row の
+        // 意味が変わるため load 時に弾ける。FullSymDedup は dims が Full と同一なので特に
+        // hash で判別する)。
+        let mut seen = vec![
+            FeatureSet::HalfKpKingSafetyDistinguishGolds
+                .spec()
+                .feature_hash(),
+        ];
+        for fs in extensible_feature_sets() {
             let base = fs.spec();
             seen.push(base.feature_hash());
             for profile in ALL_PROFILES {
@@ -1329,7 +1824,7 @@ mod tests {
         let n = seen.len();
         seen.sort_unstable();
         seen.dedup();
-        assert_eq!(seen.len(), n, "合成 feature_hash に衝突がある (35 通り)");
+        assert_eq!(seen.len(), n, "合成 feature_hash に衝突がある (36 通り)");
     }
 
     #[test]
@@ -1428,7 +1923,7 @@ mod tests {
 
     #[test]
     fn effect_bucket_getters_multiply_base_dims() {
-        for fs in FeatureSet::ALL {
+        for fs in extensible_feature_sets() {
             let base = fs.spec();
             for cfg in ALL_EFFECT_BUCKET_CONFIGS {
                 let spec = base.with_effect_bucket_config(cfg);
@@ -1451,8 +1946,12 @@ mod tests {
 
     #[test]
     fn effect_bucket_config_hashes_keep_all_specs_distinct() {
-        let mut seen = Vec::new();
-        for fs in FeatureSet::ALL {
+        let mut seen = vec![
+            FeatureSet::HalfKpKingSafetyDistinguishGolds
+                .spec()
+                .feature_hash(),
+        ];
+        for fs in extensible_feature_sets() {
             let base = fs.spec();
             seen.push(base.feature_hash());
             for cfg in ALL_EFFECT_BUCKET_CONFIGS {
@@ -1464,7 +1963,56 @@ mod tests {
         let n = seen.len();
         seen.sort_unstable();
         seen.dedup();
-        assert_eq!(seen.len(), n, "合成 feature_hash に衝突がある (25 通り)");
+        assert_eq!(seen.len(), n, "合成 feature_hash に衝突がある (26 通り)");
+    }
+
+    #[test]
+    #[should_panic(expected = "king safety feature sets cannot use threat profiles")]
+    fn with_threat_profile_rejects_king_safety() {
+        FeatureSet::HalfKpKingSafetyDistinguishGolds
+            .spec()
+            .with_threat_profile(ThreatProfile::CrossSide);
+    }
+
+    #[test]
+    #[should_panic(expected = "king safety feature sets cannot use effect buckets")]
+    fn with_effect_bucket_config_rejects_king_safety() {
+        FeatureSet::HalfKpKingSafetyDistinguishGolds
+            .spec()
+            .with_effect_bucket_config(EffectBucketConfig::KINGFIXED_2X2);
+    }
+
+    #[test]
+    fn ft_file_rows_put_king_safety_before_the_base_rows() {
+        let spec = FeatureSet::HalfKpKingSafetyDistinguishGolds.spec();
+        assert_eq!(spec.ft_file_rows(), [177_876..190_548, 0..177_876]);
+        assert_eq!(
+            spec.with_ft_factorize().ft_file_rows(),
+            spec.ft_file_rows(),
+            "the virtual factorizer rows are not part of the file"
+        );
+
+        for fs in extensible_feature_sets() {
+            let base = fs.spec();
+            let rows = base.ft_in();
+            assert_eq!(base.ft_file_rows(), [rows..rows, 0..rows]);
+            let threat = base.with_threat_profile(ThreatProfile::CrossSide);
+            assert_eq!(threat.ft_file_rows(), [rows..rows, 0..rows]);
+            let bucketed = base.with_effect_bucket_config(EffectBucketConfig::KINGFIXED_2X2);
+            assert_eq!(bucketed.ft_file_rows(), [rows * 4..rows * 4, 0..rows * 4]);
+        }
+    }
+
+    #[test]
+    fn king_safety_wall_rows_follow_the_base_rows() {
+        let spec = FeatureSet::HalfKpKingSafetyDistinguishGolds.spec();
+        let walls: Vec<_> = spec.king_safety_wall_rows().collect();
+        assert_eq!(walls.len(), 24);
+        assert_eq!(walls[0], 177_876 + 512..177_876 + 528);
+        assert_eq!(walls[23].end, spec.ft_in());
+        for fs in extensible_feature_sets() {
+            assert_eq!(fs.spec().king_safety_wall_rows().count(), 0);
+        }
     }
 
     #[test]
@@ -1503,7 +2051,7 @@ mod tests {
         };
 
         let cfg = EffectBucketConfig::KINGFIXED_2X2;
-        for fs in FeatureSet::ALL {
+        for fs in extensible_feature_sets() {
             let base = fs.spec();
             let spec = base.with_effect_bucket_config(cfg);
             for (i, psv) in records.iter().take(20).enumerate() {

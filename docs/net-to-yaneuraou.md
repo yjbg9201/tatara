@@ -29,7 +29,7 @@ cargo run --release -p nnue-trainer -- \
   --data /path/to/training.psv \
   --output /path/to/checkpoints \
   --output-format yaneuraou \
-  layerstack \
+  layerstack --layerstack-head split-skip \
   --bucket-mode kingrank9
 ```
 
@@ -37,7 +37,8 @@ cargo run --release -p nnue-trainer -- \
 組合せだけを受理し、`progresskpabs`、`progresskpabsq16`、Simple、PSQT、Threat、EffectBucket は明示的に
 エラーにする。学習 config から bucket routing mode を判定できるため、この経路では
 `--assume-kingrank9` は不要。`progresskpabs` で学習した net は tatara `.bin` で出力し、
-`net_to_yo --assume-progresskpabs` で変換する。
+`net_to_yo --assume-progresskpabs` で変換する。YaneuraOu 形式への変換は KingRank9
+の 9 bucket または `progresskpabs` の 1〜9 bucket に対応し、10 bucket 以上の net は拒否する。
 
 ## `net_from_yo` — YaneuraOu → tatara
 
@@ -77,8 +78,9 @@ dense weight の 32 境界 padding 列は復元時に除去する。`net_to_yo` 
 progress kp abs の評価ファイルを YaneuraOu で使うときは、学習に使った進行度係数
 (`progress.bin`、[進行度係数の用意](progress-bin.md)) を `nn.bin` と同じ directory に置き、
 `YANEURAOU_ENGINE_SFNN_<key>_<ft>_<h1>_<h2>_progress<N>` で build する。YaneuraOu の
-アーキ生成器が受理する progress bucket 数は 2 / 3 / 4 / 8 / 16 / 32 で、tatara の 2〜9 との
-共通部分 (2 / 3 / 4 / 8) 以外は YaneuraOu 側に対応 build が無い。N=1 は suffix なしの
+アーキ生成器が受理する progress bucket 数は 2 / 3 / 4 / 8 / 16 / 32。tatara は
+1〜64 bucket で学習でき、`net_to_yo` が対応する 1〜9 bucket の範囲でアーキ生成器と
+共通する progress build は 2 / 3 / 4 / 8。N=1 は suffix なしの
 `YANEURAOU_ENGINE_SFNN_<key>_<ft>_<h1>_<h2>` (単一 LayerStack) で使え、`progress.bin` は要らない。
 進行度の計算方法 (f32 か、係数と閾値を 65536 倍した整数か) は YaneuraOu の build によって
 異なり、整数で計算する build では bucket 境界ちょうど付近の局面で tatara の f32 計算と
@@ -95,7 +97,7 @@ tatara の評価・学習ツールは保存された bucket 数 (9) で進行度
 
 ## 対応する feature set と次元
 
-tatara の 5 feature set はいずれも YaneuraOu SFNN feature と同一の
+次の 5 feature set は YaneuraOu SFNN feature と同一の
 Apery-BonaPiece index 規約で恒等一致するため、重みを並べ替えずそのまま移送できる。
 
 | tatara feature set | YaneuraOu feature | `nnue_arch_gen.py` キー |
@@ -116,6 +118,7 @@ YaneuraOu の既定 `SFNN-1536` 構造名を出力し、それ以外は生成器
 YaneuraOu SFNN に受け皿が無いため、次を含む `.bin` は明示的にエラーにする。
 
 - PSQT / Threat / EffectBucket block を持つ net (`arch_str` に該当トークンがある)
+- `halfkp-kingsafety-distinguishgolds` で学習した net
 - routing と合わない bucket 数 (`--assume-kingrank9` は 9、`--assume-progresskpabs` は 1〜9)
 
 前提として、YaneuraOu 側は `DISTINGUISH_GOLDS` 無効 (既定) で build する。有効

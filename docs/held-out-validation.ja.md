@@ -15,12 +15,22 @@ validation を有効化する。validation 用に「勾配更新に一切使わ�
 |---|---|---|
 | `--test-tail-positions <N>` | held-out の **source**: `--data` の末尾 N 局面 | source A |
 | `--test-data <PATH>` | held-out の **source**: 別 PSV または HCPE ファイル | source B |
-| `--test-positions <K>` | 選んだ source から毎 superbatch **評価する局面数** | evaluation size、両 source 共用 |
+| `--test-positions <K>` | 選んだ source から毎 superbatch **評価する局面数の上限** (省略時は全部) | evaluation size、両 source 共用 |
 
 `--test-tail-positions` と `--test-data` は held-out source の選択肢で、排他
-(どちらか 1 つ、または両方未指定 = held-out 無効)。`--test-positions` は
-source 選択とは別軸のパラメータで、選ばれた source の先頭から K 局面
-(満タン batch 切上げ) を毎 superbatch 末に評価する。
+(どちらか 1 つ、または両方未指定 = held-out 無効)。`--test-positions` を省くと
+選んだ source の使用可能な局面をすべて評価する (`--test-data` はファイル全体、
+`--test-tail-positions` は取り置いた末尾全体)。`--test-positions` を指定すると、
+source の先頭から使用可能な局面をその数まで取る。どちらの場合も評価する局面数は
+16 の倍数に切り下げ、学習 batch の大きさには依存しない。使用可能な局面が
+16 局面に満たない場合はエラーになる。
+
+検証集合は起動時に一度だけ読み込み、毎 superbatch 同じ集合を評価する。ホストの
+メモリには教師の record のまま 1 局面あたり約 40 バイトで持ち (100 万局面で約
+40 MB)、特徴への展開は評価のときに batch ごとに行う。評価の間は、これに展開済みの
+batch が最大 2 つ分加わる (batch 65536 で約 50 MB、Threat 特徴を使うネットでは約
+250 MB)。展開には最大 `--threads` 本の thread を使う。局面数に比例して検証の時間も
+増えるので、大きな検証ファイルを渡すときは `--test-positions` で上限を付ける。
 
 ## どちらの source を選ぶか
 
@@ -40,23 +50,28 @@ source 選択とは別軸のパラメータで、選ばれた source の先頭�
 
 ## 使用例
 
-末尾 100 万局面を holdout に切り分け、うち先頭 1 万局面を毎 superbatch で評価:
+末尾 100 万局面を holdout に切り分け、毎 superbatch その全部を評価する。
+共有データのディレクトリ構成を使う場合は、[学習 Quickstart](training-quickstart.ja.md#チェックポイントの保存先)に従って
+`SHOGI_DATA` を設定する。
 
 ```bash
+run_name=my-held-out-run
+run_dir="${SHOGI_DATA:?Set SHOGI_DATA to your data root}/runs/tatara/$run_name"
+
 target/release/nnue-train \
   --data <path/to/shuffled-psv.bin> \
   --test-tail-positions 1000000 \
-  --test-positions 10000 \
-  --output checkpoints/<run-name> --net-id <run-name> \
+  --output "${run_dir:?}" --net-id "$run_name" \
   --superbatches <N> --threads <N> \
-  layerstack --progress-coeff <path/to/progress.bin>
+  layerstack --layerstack-head split-skip --progress-coeff <path/to/progress.bin>
 ```
 
 ## 指標の読み方
 
 `test_loss` は `train_loss` と同じ loss kernel (sigmoid-MSE または WRM) で計算する。
-既定では各 superbatch の training WDL lambda に従うが、`--validation-wdl` で validation
-だけを固定 lambda にできる。training の blend は一定の `--wdl`、線形の
+既定では各 superbatch の WDL スケジュールに従う。`--validation-wdl` を指定すると
+validation の lambda を固定できる。WDL jitter は学習時のみ適用する。
+training の blend は一定の `--wdl`、線形の
 `--start-wdl` / `--end-wdl` taper、または `--wdl` と `--wdl-cycle-delta` の cosine cycle を
 選べる。設定方法は
 [学習スケジュール](training-schedule.ja.md) を参照。`test_loss − train_loss` の差が広がっていけば過学習の兆候、
@@ -78,8 +93,8 @@ target/release/nnue-train \
 | `--threat-ablate <spec>` | 評価前に threat 特徴 row の pair-class 部分集合を 0 化し、その結果の `test_loss` 増加分でその部分集合の寄与を測る。threat ネット + `--init-from` 限定。 |
 | `--threat-norm-dump` | load した threat 特徴重みの pair-class 別 L2 ノルム分解を出して終了。評価なし・GPU 不要・`--init-from` だけでよい。 |
 
-`--eval-only` は held-out source (`--test-tail-positions` か `--test-data`) と
-`--test-positions >= 1` が要る。source が `--test-data` のときは `--data` は不要
+`--eval-only` は held-out source (`--test-tail-positions` か `--test-data`) が要り、
+`--test-positions` を付けるなら 16 以上にする。source が `--test-data` のときは `--data` は不要
 (`--test-tail-positions` は末尾を `--data` から取るので必須)。`--init-from` ネットの
 feature set (`--threat-profile` 含む) は load 対象のネットと一致させること。
 

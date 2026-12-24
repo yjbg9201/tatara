@@ -46,7 +46,7 @@ GPU kernel を hand-fuse することで **極めて高速** — 実測した cu
 cargo run --release --bin nnue-train -- \
   --data /path/to/teacher.psv --progress-coeff /path/to/progress.bin \
   --feature-set halfka-hm-merged --batch-size 65536 --superbatches 8 [--all-optim] \
-  layerstack --ft-out {1536|768} --l1 {16|8} --l2 32
+  layerstack --layerstack-head split-skip --ft-out {1536|768} --l1 {16|8} --l2 32
 
 # HalfKP (simple, progress 不要; simple トレーナは --win-rate-model 必須)
 cargo run --release --bin nnue-train -- \
@@ -89,12 +89,12 @@ v9 以降の checkpoint では再指定不要。v8 以前から resume する場
 
 | アーキ | サブコマンド | 構造 |
 |---|---|---|
-| **LayerStack** | `layerstack` | 局面の進行度で出力層を bucket 別に専用化(`--num-buckets`、既定 9。Stockfish の "LayerStacks" と同じ発想)。FT 出力 `--ft-out`(既定 1536)→ `--l1`(既定 16)→ `--l2`(既定 32)|
+| **LayerStack** | `layerstack` | 局面の進行度で出力層を bucket 別に専用化(`--num-buckets`、既定 8。Stockfish の "LayerStacks" と同じ発想)。FT 出力 `--ft-out`(既定 1536)→ `--l1`(既定 16)→ `--l2`(既定 32)|
 | **Simple** | `simple` | bucket 分割のない素の NNUE(FT → 隠れ 2 層 → 単一出力)。層次元は `--arch <l1>x2-<l2>-<l3>` で指定(`l1` = FT 出力、`l2`/`l3` = 隠れ層、既定 `256x2-32-32`)、活性化 crelu / screlu / pairwise |
 
 ### 入力 feature set
 
-`--feature-set` で 5 種から選べる(既定 `halfka-hm-merged`)。玉をどう特徴に含めるかが違う:
+`--feature-set` で 6 種から選べる(既定 `halfka-hm-merged`)。玉をどう特徴に含めるかが違う:
 
 | `--feature-set` | 玉の扱い |
 |---|---|
@@ -103,6 +103,7 @@ v9 以降の checkpoint では再指定不要。v8 以前から resume する場
 | `halfka-merged` | 玉も含める。自玉と敵玉で特徴枠を 1 つに共有する |
 | `halfka-hm-split` | `halfka-split` に加え、玉が常に盤の片側へ来るよう左右反転し、玉マスを 81 → 45 に圧縮 |
 | `halfka-hm-merged`(既定) | `halfka-merged` + 同じ左右反転による玉マス圧縮 |
+| `halfkp-kingsafety-distinguishgolds` | 玉自体は駒の特徴に含めず、自玉の周囲 24 マスの駒と利きの数を特徴に加える。盤上のと・成香・成桂・成銀を金と区別する([詳細](docs/king-safety-features.md)) |
 
 既定の `halfka-hm-merged` は、Stockfish の **HalfKAv2_hm**(玉マスの左右反転 +
 自玉・敵玉の特徴枠を 1 つに共有)と同じ設計を将棋に適用したもの。
@@ -134,18 +135,24 @@ kernel のビルドと smoke test は [docs/setup.ja.md](docs/setup.ja.md)、学
 
 ## ドキュメント
 
+- [Threat の部分幅](docs/partial-threat-width.md) — 駒の FT 幅を維持して Threat の重みだけ狭める設定と export 形式。
+
 - [Setup guide](docs/setup.ja.md) — OS 別の案内、native CUDA / cuda-oxide の build
   セットアップ、サポート GPU マトリクス、CUDA toolkit root 解決
 - [Training quickstart](docs/training-quickstart.ja.md) — アーキ別の学習例 + 主要
   CLI option + resume / checkpoint 運用
 - [局面進行度 bucket: `progress.bin` の用意](docs/progress-bin.ja.md) — LayerStack
   の bucket 係数の学習と bucket 分布の確認
+- [圧縮した PSV 教師](docs/compressed-teacher.ja.md) — `psv-zstd` で PSV を `.psv.zst` に
+  変換し、ディスクに展開せずに学習に使う
 - [held-out validation](docs/held-out-validation.ja.md) — `test_loss` / `test_acc`
   の有効化、held-out source の選び方、指標の読み方
 - [Training schedules](docs/training-schedule.ja.md) — 学習率 (`--lr-schedule`) と
   WDL lambda (`--wdl` / `--start-wdl` / `--end-wdl`) のスケジューリング
 - [Fused kernel catalog](docs/kernels/fused-pattern-catalog.md) — どの kernel
   が何を担うか
+- [玉の周囲の特徴を加えた HalfKP](docs/king-safety-features.md) —
+  `halfkp-kingsafety-distinguishgolds` の学習手順、読み込めるエンジン、特徴の定義
 - [Arch string](docs/arch-string.md) — 量子化 `.bin` header に埋め込むアーキ
   記述文字列の組み立てと load 時照合 (日本語のみ)
 - [YaneuraOu 用 LayerStack net 変換](docs/net-to-yaneuraou.md) —
@@ -159,6 +166,8 @@ tatara が出力する量子化 `.bin` は [rshogi](https://github.com/SH11235/r
 限らず、アーキテクチャによっては推論部の追加実装をしないとロードできない。
 対応する 1536-16-32 LayerStack は
 [`net_to_yo`](docs/net-to-yaneuraou.md) で変換できる。
+`halfkp-kingsafety-distinguishgolds` で学習した Simple net を読めるエンジンは
+[docs/king-safety-features.md](docs/king-safety-features.md#エンジンで使う) を参照。
 学習済みの参考 net は
 [GitHub Releases](https://github.com/SH11235/tatara/releases) に添付している。
 自分で net を学習する場合の環境構築は [docs/setup.ja.md](docs/setup.ja.md) を参照。
@@ -171,6 +180,8 @@ tatara が出力する量子化 `.bin` は [rshogi](https://github.com/SH11235/r
 | **FT** | Feature Transformer — NNUE の入力 sparse → dense 層 |
 | **LayerStack shared parameter** | `l1_shared_weight` / `l1_shared_bias` は `--init-l1-shared` で初期化する bucket 非依存の L1 項。`--stack-shared-delta` は学習時の L2/L3 にゼロ初期化した shared 項を追加する |
 | **PSV** | PackedSfenValue — bullet-shogi 由来の学習データ format (1 局面 + score + WDL) |
+| **zstd / `.psv.zst`** | Zstandard 圧縮。`.psv.zst` の教師は Zstandard の seekable format で保存した PSV ([docs/compressed-teacher.ja.md](docs/compressed-teacher.ja.md)) |
+| **XXH64** | 64 bit の xxHash。高速な非暗号学的チェックサム。`psv-zstd` が圧縮した教師と元の PSV の照合に使う |
 | **HCPE** | HuffmanCodedPosAndEval — Apery / dlshogi の 38-byte 局面・score・指し手・対局結果 format |
 | **KP / KP-abs** | King-Piece relative feature と絶対値版 (progress / 入玉判定用) |
 | **Q16** | 65536 倍 (小数部 16 bit) の固定小数点。`--bucket-mode progresskpabsq16` は progress 係数と bucket 閾値をこの形で量子化する |
@@ -179,9 +190,12 @@ tatara が出力する量子化 `.bin` は [rshogi](https://github.com/SH11235/r
 | **CReLU / SCReLU / Pairwise** | NNUE の活性化関数。CReLU = Clipped ReLU、SCReLU = Squared Clipped ReLU、Pairwise = 前半と後半の要素積で入力次元を半減。`simple` アーキの `--activation` で選択 |
 | **RAdam / Ranger** | Rectified Adam / Ranger optimizer (Ranger = RAdam + lookahead) |
 | **WRM** | Win-rate model loss (bullet `--win-rate-model` 由来) |
+| **WSD** | Warmup-stable-decay。学習率を最初に上げ、最大値で保ち、最後に下げる schedule (`--lr-schedule wsd`)。[docs/training-schedule.ja.md](docs/training-schedule.ja.md#warmup-stable-decaywsd) を参照 |
 | **QA / QB / FV_SCALE** | 量子化スケール定数。QA = FT weight / bias の量子化 multiplier (`simple` アーキでは活性化で決まる: CReLU / Pairwise は 127、SCReLU は 255)、QB = dense weight の scale (64)。FV_SCALE は net 出力を centipawn 評価値へ戻す係数。`simple` の活性化出力は常に 127-scale のため、既定値は `round(127 × QB / 学習 scale)`。`--fv-scale` で上書きでき、省略時は v9 以降の resume checkpoint、次に `--init-from` の入力 net から値を引き継ぐ |
 | **WDL** | Win/Draw/Loss — 対局結果ターゲット (1.0 / 0.5 / 0.0)。WDL lambda で教師 score と blend する。[docs/training-schedule.ja.md](docs/training-schedule.ja.md) を参照 |
+| **WLD** | Win/Loss/Draw — サンプリングオプション `--wld-skip` が学習の評価値と照らし合わせる対局の結果 |
 | **FNV-1a** | Fowler–Noll–Vo hash の 1a 版。暗号用途ではない簡単なハッシュで、学習器は resume 用 checkpoint に保存するレシピの指紋に 64 bit 版を使う |
+| **SHA-256** | 256 bit の要約値を出す SHA-2 のハッシュ。bucket ごとの間引きを使う学習で、進行度の係数ファイルが resume の前後で変わっていないかを確かめるため、学習器は `*.loader.json` にその SHA-256 を保存する |
 | **SPRT** | Sequential Probability Ratio Test — 2 つの net を対局させ棋力差を逐次検定する手法。学習済 net の品質確認に使う |
 | **superbatch** | bullet 用語で「複数 batch を 1 単位として lr/wdl scheduler を進める」単位 |
 | **PTX** | Parallel Thread Execution — NVIDIA GPU 向け仮想 ISA。CUDA C++ / Rust → PTX (`.ptx` テキスト) → CUDA driver の JIT が SASS (実機機械語) に compile して実行。世代非依存に配布可 (sm_80 向け PTX を sm_86/89/90 が forward-compat で実行できる)。`docs/setup.ja.md` のサポート GPU マトリクス参照 |
@@ -194,6 +208,11 @@ tatara が出力する量子化 `.bin` は [rshogi](https://github.com/SH11235/r
 - [bullet](https://github.com/jw1912/bullet) — 上流 (NNUE training framework)
 - [bullet-shogi](https://github.com/SH11235/bullet-shogi) — bullet の将棋向け fork
 - [cuda-oxide](https://github.com/NVlabs/cuda-oxide) — Rust → PTX rustc backend
+
+## 開発の支援
+
+[GitHub Sponsors](https://github.com/sponsors/SH11235) で開発を支援できます。「レシピ」の段で支援すると、評価関数の学習条件と対局結果をまとめた非公開リポジトリと、
+NNUE Lab の[スポンサー向け実験記録](https://nnue-lab.sh11235.com/sponsor) (学習曲線と対局結果) を閲覧できます。
 
 ## License
 

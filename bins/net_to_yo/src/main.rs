@@ -10,6 +10,9 @@ use nnue_format::{
 };
 use shogi_features::FeatureSet;
 
+#[path = "../../common/conversion_output.rs"]
+mod conversion_output;
+
 /// 変換対象の SFNN 次元上限。実在アーキは十分収まり、壊れた arch 文字列 (0 次元 /
 /// 巨大値) が overflow や過大 allocation を起こす前に弾くための健全性ガード。
 const MAX_FT_OUT: usize = 8192;
@@ -73,7 +76,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     reject_trailing_data(&mut reader)?;
 
-    let output = File::create(&args.output)?;
+    let output = conversion_output::open(reader.get_ref(), &args.output)?;
     let mut writer = BufWriter::new(output);
     save_yaneuraou_with_routing(&mut writer, &weights, routing)?;
     writer.flush()?;
@@ -94,8 +97,8 @@ fn routing_from_assertions(
 }
 
 /// `.bin` header (version + network_hash + arch_str + num_buckets) を読み、変換
-/// 可能な SFNN アーキかを判定する。PSQT / threat / effect bucket / routing と合わない
-/// bucket 数 / 未知 feature は YaneuraOu SFNN に受け皿が無いため明示的に reject する。
+/// 可能な SFNN アーキかを判定する。PSQT / threat / effect bucket / 玉の周囲の特徴 / routing と
+/// 合わない bucket 数 / 未知 feature は YaneuraOu SFNN に受け皿が無いため明示的に reject する。
 fn detect_arch<R: Read>(reader: &mut R, routing: YaneuraOuRouting) -> io::Result<DetectedArch> {
     let version = read_u32(reader)?;
     if version != NNUE_VERSION && version != LEGACY_NNUE_VERSION_BUCKETS9 {
@@ -113,6 +116,7 @@ fn detect_arch<R: Read>(reader: &mut R, routing: YaneuraOuRouting) -> io::Result
     reader.read_exact(&mut arch_bytes)?;
     let arch_str = std::str::from_utf8(&arch_bytes)
         .map_err(|error| invalid_input_err(format!("arch string is not UTF-8: {error}")))?;
+    let mut arch = parse_arch_str(arch_str)?;
 
     // num_buckets は現行 version のみ header に持ち、legacy は暗黙 9。
     let num_buckets = if version == LEGACY_NNUE_VERSION_BUCKETS9 {
@@ -136,7 +140,6 @@ fn detect_arch<R: Read>(reader: &mut R, routing: YaneuraOuRouting) -> io::Result
         _ => {}
     }
 
-    let mut arch = parse_arch_str(arch_str)?;
     arch.num_buckets = num_buckets;
     Ok(arch)
 }
@@ -146,7 +149,18 @@ fn detect_arch<R: Read>(reader: &mut R, routing: YaneuraOuRouting) -> io::Result
 /// `Features=<name>(Friend)[<in>-><ft>x2],...,Network=AffineTransform[1<-<l2_out>](...
 /// SqrClippedReLU[<l2_in>](AffineTransform[<l1_out>-<ft*2>]...`。
 fn parse_arch_str(arch_str: &str) -> io::Result<DetectedArch> {
-    for unsupported in ["PSQT=", "Threat=", "EffectBucket="] {
+    use nnue_format::layerstack_weights::FtQa;
+    if FtQa::from_arch(arch_str)? != FtQa::Qa127 {
+        return invalid_input("YaneuraOu output requires a LayerStack FT scale of 127");
+    }
+    if nnue_format::LayerStackHead::from_arch(arch_str)? == nnue_format::LayerStackHead::DenseConcat
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DenseConcat cannot be converted to YaneuraOu SFNN",
+        ));
+    }
+    for unsupported in ["PSQT=", "Threat=", "EffectBucket=", "ls_bucket="] {
         if arch_str.contains(unsupported) {
             let token = unsupported.trim_end_matches('=');
             return invalid_input(format!(
@@ -162,6 +176,11 @@ fn parse_arch_str(arch_str: &str) -> io::Result<DetectedArch> {
         .into_iter()
         .find(|fs| fs.spec().arch_feature_name() == features)
         .ok_or_else(|| invalid_input_err(format!("unknown feature set `{features}`")))?;
+    if feature_set.spec().king_safety_dims() != 0 {
+        return invalid_input(format!(
+            "{features} models are not representable in YaneuraOu SFNN and cannot be converted"
+        ));
+    }
 
     let ft_out = between(arch_str, "->", "x2")
         .ok_or_else(|| invalid_input_err("arch string has no `-><ft>x2` token".to_string()))
@@ -260,6 +279,15 @@ mod tests {
     }
 
     #[test]
+    fn parse_arch_str_rejects_ft_scale_255() {
+        let err = parse_arch_str("qa=255").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("requires a LayerStack FT scale of 127")
+        );
+    }
+
+    #[test]
     fn parse_arch_str_roundtrips_build_arch_str_over_dims_and_features() {
         let configs = [
             (FeatureSet::HalfKaHmMerged, 1536_usize, 16_usize, 32_usize),
@@ -339,6 +367,26 @@ mod tests {
                 "expected {token} in error, got: {error}"
             );
         }
+    }
+
+    #[test]
+    fn parse_arch_str_rejects_king_safety_features() {
+        let spec = FeatureSet::HalfKpKingSafetyDistinguishGolds.spec();
+        let arch_str = build_arch_str(
+            spec.arch_feature_name(),
+            spec.ft_in(),
+            1536,
+            16,
+            30,
+            32,
+            Some(28),
+            None,
+            None,
+            None,
+        );
+        let error = parse_arch_str(&arch_str).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("KingSafety"), "{error}");
     }
 
     #[test]
@@ -445,7 +493,7 @@ mod tests {
             .expect("progress bucket count in range");
             assert_eq!(arch.num_buckets, buckets as usize);
         }
-        for buckets in [0_u32, 10] {
+        for buckets in [0_u32, 10, 64] {
             let bytes = header_bytes(NNUE_VERSION, &arch_str, Some(buckets));
             let error = detect_arch(
                 &mut std::io::Cursor::new(bytes),

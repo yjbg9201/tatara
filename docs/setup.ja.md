@@ -140,7 +140,7 @@ WSL backend比較mode、統計、結果の扱いは[Native CUDA benchmark](nativ
 SCReLU / Pairwise と任意のhidden dimensionに対応する。LayerStackは可変層次元とbucket
 mode、PSQT、feature factorizer、threat / effect featureに対応する。両architectureとも
 FP32 / FP16 option/state (TF32 ON / OFF)、Sigmoid / WRM (拡張設定を含む)、norm loss、
-Ranger / RAdam / AdamWを利用でき、各trainerが起動し得る全kernelを収録する。
+Ranger / RAdam / AdamW / momentum 付き SGD を利用でき、各trainerが起動し得る全kernelを収録する。
 
 ## Windows (WSL2) の準備
 
@@ -191,9 +191,10 @@ cargo test --workspace --exclude gpu-runtime --exclude progress-kpabs-train --ex
 | GPU | **公式: Ampere+ (sm_80+)**。native CUDA は Turing (sm_75) にも対応し、cuda-oxide では `CUDA_OXIDE_TARGET=sm_75` が必要 | 埋め込む PTX architecture は install 済み nvcc が報告する範囲が上限 |
 
 既定の native backend は `nvidia-smi` が報告する最小の compute capability を選び、
-すべての可視 GPU で JIT 可能な PTX を生成する。GPU が install 済み toolkit より
-新しい場合は `nvcc --list-gpu-arch` が報告する最大の virtual architecture へ丸め、
-CUDA driver が新しい GPU 向けにその PTX を JIT compile する。
+その対象の機械語と PTX を両方埋め込む。CUDA driver は互換性のある機械語を直接
+読み込める。それ以外の対応 GPU では読み込み時に PTX を JIT コンパイルする。
+GPU がインストール済みの toolkit より新しい場合は、ビルド対象を
+`nvcc --list-gpu-arch` が報告する最大の virtual architecture に合わせる。
 `TATARA_CUDA_COMPUTE` はこの選択を明示的に上書きする場合だけ設定する。
 
 ## CUDA toolkit root の解決

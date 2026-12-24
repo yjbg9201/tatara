@@ -45,6 +45,7 @@ use gpu_kernels::pointwise::norm_loss::{norm_loss_apply_cpu, norm_loss_compute_n
 use gpu_kernels::pointwise::radam_step::{radam_compute_step_size_denom, radam_step_cpu};
 use gpu_kernels::pointwise::ranger_step::{ranger_lookahead_lerp_cpu, ranger_step_cpu};
 use gpu_kernels::pointwise::screlu_fwd::screlu_fwd_cpu;
+use gpu_kernels::pointwise::wdl_jitter::{WdlBlend, step_key};
 use gpu_kernels::sparse::ft_factorize::{
     FT_FACTORIZE_BASE, FT_FACTORIZE_PER_EFFECT_BUCKET, FT_FACTORIZE_POOL_EFFECT_BUCKETS,
     FtFactorizeLayout, ft_fold_virtual_cpu, ft_reduce_virtual_grad_cpu,
@@ -1074,6 +1075,7 @@ fn simple_trainer_ft_out_gt_1024_steps() -> Result<(), Box<dyn std::error::Error
                     ft_fp16_out,
                     fp16_opt_state: false,
                     tf32: false,
+                    ft_state_host: false,
                 },
                 &init,
             )?;
@@ -1298,10 +1300,9 @@ fn bias_grad_l1_shared_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-// -- dense_mm_bucket fwd / bwd_input / bwd_weight / bias_grad (9 buckets, -1 padding) --
+// -- Dense per-bucket kernels and padding --
 
-/// batch を num_buckets(=9) より大きくして全 bucket を踏み、`-1` (out-of-range)
-/// と `>= num_buckets` の position も入れる。
+/// A batch of at least `num_buckets + 2` rows includes every bucket and both invalid IDs.
 fn bucket_idx_with_padding(batch: usize, num_buckets: usize) -> Vec<i32> {
     (0..batch)
         .map(|i| match i % (num_buckets + 2) {
@@ -1315,10 +1316,10 @@ fn bucket_idx_with_padding(batch: usize, num_buckets: usize) -> Vec<i32> {
 #[test]
 fn dense_mm_fwd_bucket_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
     let (_ctx, module, stream) = open_module()?;
-    let batch = 13_usize; // > 9 + 2 → all buckets + both out-of-range kinds
+    let batch = 13_usize;
     let in_dim = 30_usize;
     let out_dim = 32_usize;
-    let nb = DEFAULT_NUM_BUCKETS;
+    let nb = 9;
     let x: Vec<f32> = (0..batch * in_dim).map(|i| i as f32 * 0.01 - 1.0).collect();
     let w: Vec<f32> = (0..nb * out_dim * in_dim)
         .map(|i| i as f32 * 0.0007 + 0.05)
@@ -1365,10 +1366,9 @@ fn dense_mm_fwd_bucket_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
 #[test]
 fn dense_mm_fwd_bucket_tiled_l1_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
     let (_ctx, module, stream) = open_module()?;
-    // tiled (L1): in_dim % 16 == 0、out_dim == 16、batch % 16 == 0、num_buckets <= 9
     for &(batch, in_dim) in &[(16_usize, 16_usize), (32, 64), (48, 96), (64, 32)] {
         let out_dim = 16_usize;
-        let nb = DEFAULT_NUM_BUCKETS;
+        let nb = 9;
         let x: Vec<f32> = (0..batch * in_dim).map(|i| i as f32 * 0.01 - 1.0).collect();
         let w: Vec<f32> = (0..nb * out_dim * in_dim)
             .map(|i| i as f32 * 0.0007 + 0.05)
@@ -1430,15 +1430,15 @@ fn dense_mm_fwd_bucket_tiled_l1_matches_cpu() -> Result<(), Box<dyn std::error::
 fn bucket_sort_fwd_l1_with_shared_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
     let (_ctx, module, stream) = open_module()?;
     // out_dim は 16 幅 out-tile (grid_y) で消化する。16 / 16 倍数 / 非倍数を網羅。
-    for &(batch, in_dim, out_dim) in &[
-        (16_usize, 16_usize, 16_usize),
-        (32, 64, 32),
-        (48, 96, 24),
-        (64, 32, 8),
-        (32, 48, 17),
-        (48, 208, 16),
+    for &(batch, in_dim, out_dim, nb) in &[
+        (16_usize, 16_usize, 16_usize, 32),
+        (32, 64, 32, 32),
+        (48, 96, 24, 32),
+        (64, 32, 8, 32),
+        (32, 48, 17, 32),
+        (80, 48, 17, MAX_SUPPORTED_NUM_BUCKETS),
+        (48, 208, 16, 32),
     ] {
-        let nb = DEFAULT_NUM_BUCKETS;
         let padded = padded_sort_batch(batch, nb);
         let x: Vec<f32> = (0..batch * in_dim).map(|i| i as f32 * 0.01 - 1.0).collect();
         let w: Vec<f32> = (0..nb * out_dim * in_dim)
@@ -1576,14 +1576,14 @@ fn bucket_sort_fwd_l1_with_shared_matches_cpu() -> Result<(), Box<dyn std::error
 fn bucket_sort_bwd_input_l1_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
     let (_ctx, module, stream) = open_module()?;
     // out_dim は 16 幅 K-tile で消化する (16 / 16 倍数 / 非倍数を網羅)。in_dim % 16 == 0 が契約。
-    for &(batch, in_dim, out_dim) in &[
-        (16_usize, 16_usize, 16_usize),
-        (32, 64, 32),
-        (48, 96, 24),
-        (64, 32, 8),
-        (32, 48, 17),
+    for &(batch, in_dim, out_dim, nb) in &[
+        (16_usize, 16_usize, 16_usize, 32),
+        (32, 64, 32, 32),
+        (48, 96, 24, 32),
+        (64, 32, 8, 32),
+        (32, 48, 17, 32),
+        (80, 48, 17, MAX_SUPPORTED_NUM_BUCKETS),
     ] {
-        let nb = DEFAULT_NUM_BUCKETS;
         let padded = padded_sort_batch(batch, nb);
         let dy: Vec<f32> = (0..batch * out_dim)
             .map(|i| i as f32 * 0.013 - 0.4)
@@ -1713,7 +1713,7 @@ fn dense_mm_bwd_input_bucket_matches_cpu() -> Result<(), Box<dyn std::error::Err
     let batch = 13_usize;
     let in_dim = 30_usize;
     let out_dim = 32_usize;
-    let nb = DEFAULT_NUM_BUCKETS;
+    let nb = 9;
     let dy: Vec<f32> = (0..batch * out_dim)
         .map(|i| i as f32 * 0.013 - 0.4)
         .collect();
@@ -1762,7 +1762,7 @@ fn dense_mm_bwd_weight_bucket_matches_cpu() -> Result<(), Box<dyn std::error::Er
     let batch = 13_usize;
     let in_dim = 30_usize;
     let out_dim = 32_usize;
-    let nb = DEFAULT_NUM_BUCKETS;
+    let nb = 9;
     let x: Vec<f32> = (0..batch * in_dim).map(|i| i as f32 * 0.01 - 1.0).collect();
     let dy: Vec<f32> = (0..batch * out_dim)
         .map(|i| i as f32 * 0.013 - 0.4)
@@ -1804,25 +1804,84 @@ fn dense_mm_bwd_weight_bucket_matches_cpu() -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
+fn bucket_weight_test_ids(batch: usize, num_buckets: usize) -> Vec<i32> {
+    let mut ids = bucket_idx_with_padding(batch, num_buckets);
+    for (row, bucket) in ids.iter_mut().enumerate() {
+        if num_buckets > 2 && *bucket == 1 {
+            *bucket = -1;
+        } else if (0..num_buckets as i32 - 1).contains(bucket) && row % 3 == 0 {
+            *bucket = 0;
+        }
+    }
+    ids
+}
+
+struct BucketWeightTestLayout {
+    permutation: DeviceBuffer<i32>,
+    offsets: DeviceBuffer<u32>,
+    counts: DeviceBuffer<u32>,
+    chunks: u32,
+    row_shift: u32,
+}
+
+impl BucketWeightTestLayout {
+    fn upload(
+        stream: &CudaStream,
+        bucket_idx: &[i32],
+        num_buckets: usize,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let row_shift = 5;
+        let padded_batch = padded_sort_batch(bucket_idx.len(), num_buckets);
+        let mut permutation = Vec::with_capacity(padded_batch);
+        let mut offsets = Vec::with_capacity(num_buckets + 1);
+        let mut counts = Vec::with_capacity(num_buckets + 1);
+        for bucket in 0..num_buckets {
+            let start = permutation.len();
+            offsets.push(start as u32);
+            permutation.extend(
+                bucket_idx
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter_map(|(row, &id)| (id == bucket as i32).then_some(row as i32)),
+            );
+            counts.push((permutation.len() - start) as u32);
+            permutation.resize(permutation.len().next_multiple_of(16), -1);
+        }
+        offsets.push(permutation.len() as u32);
+        counts.push(0);
+        permutation.resize(padded_batch, -1);
+        Ok(Self {
+            permutation: DeviceBuffer::from_host(stream, &permutation)?,
+            offsets: DeviceBuffer::from_host(stream, &offsets)?,
+            counts: DeviceBuffer::from_host(stream, &counts)?,
+            chunks: ((padded_batch as u32) >> row_shift) + num_buckets as u32,
+            row_shift,
+        })
+    }
+}
+
 #[test]
-fn dense_mm_bwd_weight_bucket_tiled_l2_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
+fn dense_mm_bwd_weight_bucket_grid_l2_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
     // L2 weight backward: out_dim は L2 出力次元 (`--l2`、可変)、in_dim = l2_in
     // (= 2*(l1_out-1)、`--l1` 依存)。既定 out_dim 32 と非既定 {16, 64, 256} を
     // 各種 in_dim・非 16 倍数 out_dim と組み合わせて検証する。
     let (_ctx, module, stream) = open_module()?;
-    for &(batch, in_dim, out_dim) in &[
-        (16_usize, 30_usize, 32_usize), // 既定形状
-        (64, 46, 16),
-        (256, 62, 64),
-        (1024, 14, 256),
-        (32, 96, 30), // 非 16 倍数の out_dim
+    for &(batch, in_dim, out_dim, nb) in &[
+        (16_usize, 30_usize, 32_usize, 9), // 既定形状
+        (65, 46, 16, 1),
+        (129, 62, 64, 2),
+        (1024, 14, 256, 8),
+        (32, 96, 30, 9), // 非 16 倍数の out_dim
+        (259, 30, 64, 16),
+        (513, 46, 17, 32),
+        (513, 46, 17, MAX_SUPPORTED_NUM_BUCKETS),
     ] {
-        let nb = DEFAULT_NUM_BUCKETS;
         let x: Vec<f32> = (0..batch * in_dim).map(|i| i as f32 * 0.01 - 1.0).collect();
         let dy: Vec<f32> = (0..batch * out_dim)
             .map(|i| i as f32 * 0.013 - 0.4)
             .collect();
-        let bucket_idx = bucket_idx_with_padding(batch, nb);
+        let bucket_idx = bucket_weight_test_ids(batch, nb);
         let mut dw_cpu = vec![0.0_f32; nb * out_dim * in_dim];
         dense_mm_bwd_weight_bucket_cpu(
             &x,
@@ -1837,12 +1896,11 @@ fn dense_mm_bwd_weight_bucket_tiled_l2_matches_cpu() -> Result<(), Box<dyn std::
 
         let x_dev = DeviceBuffer::from_host(&stream, &x)?;
         let dy_dev = DeviceBuffer::from_host(&stream, &dy)?;
-        let bidx_dev = DeviceBuffer::from_host(&stream, &bucket_idx)?;
         let dw_dev = DeviceBuffer::<f32>::zeroed(&stream, nb * out_dim * in_dim)?;
-        let num_splits = 8_usize;
         let cell_blocks = (out_dim * in_dim).div_ceil(256);
+        let layout = BucketWeightTestLayout::upload(&stream, &bucket_idx, nb)?;
         let config = LaunchConfig {
-            grid_dim: (cell_blocks as u32, num_splits as u32, 1),
+            grid_dim: (cell_blocks as u32, layout.chunks, 1),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -1850,15 +1908,16 @@ fn dense_mm_bwd_weight_bucket_tiled_l2_matches_cpu() -> Result<(), Box<dyn std::
             // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
             // stream の完了を待つ同期点まで生存する device allocation。
             cuda_launch! {
-                kernel: dense_mm_bwd_weight_bucket_tiled_l2, stream: stream, module: module,
+                kernel: dense_mm_bwd_weight_bucket_grid_l2, stream: stream, module: module,
                 config: config,
-                args: [slice(x_dev), slice(dy_dev), slice(bidx_dev), slice(dw_dev),
-                       batch as u32, in_dim as u32, out_dim as u32, nb as u32]
+                args: [slice(x_dev), slice(dy_dev), slice(layout.permutation),
+                       slice(layout.offsets), slice(layout.counts), slice(dw_dev),
+                       layout.row_shift, in_dim as u32, out_dim as u32, nb as u32]
             }
         }?;
         stream.synchronize()?;
         assert_close_rel(
-            &format!("dense_mm_bwd_weight_bucket_tiled_l2 b={batch}"),
+            &format!("dense_mm_bwd_weight_bucket_grid_l2 b={batch} nb={nb}"),
             &dw_dev.to_host_vec(&stream)?,
             &dw_cpu,
             TOL,
@@ -1868,25 +1927,27 @@ fn dense_mm_bwd_weight_bucket_tiled_l2_matches_cpu() -> Result<(), Box<dyn std::
 }
 
 #[test]
-fn dense_mm_bwd_weight_bucket_tiled_l3_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
-    // tiled L3 (out_dim=1, num_buckets=9; in_dim は L2 出力次元 l2_out、可変)。
-    // host は block_dim を in_dim に一致させる。既定 in_dim 32 と非既定
+fn dense_mm_bwd_weight_bucket_grid_l3_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
+    // L3 (out_dim=1; in_dim は L2 出力次元 l2_out、可変)。
+    // block_dim は in_dim の倍数。既定 in_dim 32 と非既定
     // {16, 64, 256}・非 16 倍数の 30 を検証する。
     let (_ctx, module, stream) = open_module()?;
-    for &(batch, in_dim) in &[
-        (16_usize, 32_usize), // 既定形状
-        (64, 16),
-        (256, 64),
-        (1024, 256),
-        (32, 30), // 非 16 倍数の in_dim
+    for &(batch, in_dim, nb) in &[
+        (16_usize, 32_usize, 9), // 既定形状
+        (65, 16, 1),
+        (129, 64, 2),
+        (1024, 256, 8),
+        (32, 30, 9), // 非 16 倍数の in_dim
+        (259, 64, 16),
+        (513, 30, 32),
+        (513, 30, MAX_SUPPORTED_NUM_BUCKETS),
     ] {
         let out_dim = 1_usize;
-        let nb = DEFAULT_NUM_BUCKETS;
         let x: Vec<f32> = (0..batch * in_dim).map(|i| i as f32 * 0.01 - 1.0).collect();
         let dy: Vec<f32> = (0..batch * out_dim)
             .map(|i| i as f32 * 0.013 - 0.4)
             .collect();
-        let bucket_idx = bucket_idx_with_padding(batch, nb);
+        let bucket_idx = bucket_weight_test_ids(batch, nb);
         let mut dw_cpu = vec![0.0_f32; nb * out_dim * in_dim];
         dense_mm_bwd_weight_bucket_cpu(
             &x,
@@ -1901,9 +1962,7 @@ fn dense_mm_bwd_weight_bucket_tiled_l3_matches_cpu() -> Result<(), Box<dyn std::
 
         let x_dev = DeviceBuffer::from_host(&stream, &x)?;
         let dy_dev = DeviceBuffer::from_host(&stream, &dy)?;
-        let bidx_dev = DeviceBuffer::from_host(&stream, &bucket_idx)?;
         let dw_dev = DeviceBuffer::<f32>::zeroed(&stream, nb * out_dim * in_dim)?;
-        let num_splits = 8_usize; // 小 grid。kernel は grid-stride で全 batch を覆う。
         // 列あたり R lane (= block_dim / in_dim) で batch reduction を並列化 (production と同じ
         // 算出)。R = in_dim を掛けて 256 を超えない最大 2 冪、block_dim = R*in_dim。
         let mut lanes = 1_usize;
@@ -1911,8 +1970,9 @@ fn dense_mm_bwd_weight_bucket_tiled_l3_matches_cpu() -> Result<(), Box<dyn std::
             lanes *= 2;
         }
         let block_dim = (lanes * in_dim) as u32;
+        let layout = BucketWeightTestLayout::upload(&stream, &bucket_idx, nb)?;
         let config = LaunchConfig {
-            grid_dim: (num_splits as u32, 1, 1),
+            grid_dim: (layout.chunks, 1, 1),
             block_dim: (block_dim, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -1920,15 +1980,16 @@ fn dense_mm_bwd_weight_bucket_tiled_l3_matches_cpu() -> Result<(), Box<dyn std::
             // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
             // stream の完了を待つ同期点まで生存する device allocation。
             cuda_launch! {
-                kernel: dense_mm_bwd_weight_bucket_tiled_l3, stream: stream, module: module,
+                kernel: dense_mm_bwd_weight_bucket_grid_l3, stream: stream, module: module,
                 config: config,
-                args: [slice(x_dev), slice(dy_dev), slice(bidx_dev), slice(dw_dev),
-                       batch as u32, in_dim as u32, out_dim as u32, nb as u32]
+                args: [slice(x_dev), slice(dy_dev), slice(layout.permutation),
+                       slice(layout.offsets), slice(layout.counts), slice(dw_dev),
+                       layout.row_shift, in_dim as u32, nb as u32]
             }
         }?;
         stream.synchronize()?;
         assert_close_rel(
-            &format!("dense_mm_bwd_weight_bucket_tiled_l3 b={batch}"),
+            &format!("dense_mm_bwd_weight_bucket_grid_l3 b={batch} nb={nb}"),
             &dw_dev.to_host_vec(&stream)?,
             &dw_cpu,
             TOL,
@@ -1940,10 +2001,9 @@ fn dense_mm_bwd_weight_bucket_tiled_l3_matches_cpu() -> Result<(), Box<dyn std::
 #[test]
 fn dense_mm_bwd_weight_bucket_tiled_l1_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
     let (_ctx, module, stream) = open_module()?;
-    // tiled (L1): in_dim % 16 == 0、out_dim == 16、batch % 16 == 0、num_buckets == 9 を要求
     for &(batch, in_dim) in &[(16_usize, 16_usize), (32, 64), (32, 96)] {
         let out_dim = 16_usize;
-        let nb = DEFAULT_NUM_BUCKETS;
+        let nb = 9;
         let x: Vec<f32> = (0..batch * in_dim).map(|i| i as f32 * 0.01 - 1.0).collect();
         let dy: Vec<f32> = (0..batch * out_dim)
             .map(|i| i as f32 * 0.013 - 0.4)
@@ -2000,14 +2060,14 @@ fn dense_mm_bwd_weight_bucket_tiled_l1_matches_cpu() -> Result<(), Box<dyn std::
 fn bucket_sort_bwd_weight_l1_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
     let (_ctx, module, stream) = open_module()?;
     // out_dim は 16 幅 out-tile を grid_x (in-tile と畳む) で消化する。16 / 倍数 / 非倍数を網羅。
-    for &(batch, in_dim, out_dim) in &[
-        (16_usize, 16_usize, 16_usize),
-        (32, 64, 32),
-        (48, 96, 24),
-        (64, 32, 8),
-        (32, 48, 17),
+    for &(batch, in_dim, out_dim, nb) in &[
+        (16_usize, 16_usize, 16_usize, 32),
+        (32, 64, 32, 32),
+        (48, 96, 24, 32),
+        (64, 32, 8, 32),
+        (32, 48, 17, 32),
+        (80, 48, 17, MAX_SUPPORTED_NUM_BUCKETS),
     ] {
-        let nb = DEFAULT_NUM_BUCKETS;
         let padded = padded_sort_batch(batch, nb);
         let x: Vec<f32> = (0..batch * in_dim).map(|i| i as f32 * 0.01 - 1.0).collect();
         let dy: Vec<f32> = (0..batch * out_dim)
@@ -2120,7 +2180,7 @@ fn bias_grad_bucket_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
     let (_ctx, module, stream) = open_module()?;
     let batch = 13_usize;
     let out_dim = 32_usize;
-    let nb = DEFAULT_NUM_BUCKETS;
+    let nb = 9;
     let dy: Vec<f32> = (0..batch * out_dim)
         .map(|i| i as f32 * 0.017 - 0.9)
         .collect();
@@ -2160,17 +2220,17 @@ fn bias_grad_bucket_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
 fn bias_grad_bucket_shared_sorted_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
     let (_ctx, module, stream) = open_module()?;
     // out_dim は L1 bias (= l1_out) と L2 bias (= l2_out) の双方を網羅する (ともに可変)。
-    for &(batch, out_dim) in &[
-        (16_usize, 16_usize), // L1 bias 既定形状
-        (32, 16),
-        (64, 16),
-        (16, 32), // L2 bias 形状
-        (48, 32),
-        (32, 24), // 非 16 倍数の l1_out
-        (48, 8),  // l1_out < 16
-        (64, 64), // l1_out > 32
+    for &(batch, out_dim, nb) in &[
+        (16_usize, 16_usize, 9),
+        (32, 16, 9),
+        (64, 16, 9),
+        (16, 32, 9),
+        (48, 32, 16),
+        (32, 24, 9),
+        (48, 8, 16),
+        (64, 64, 32),
+        (80, 64, MAX_SUPPORTED_NUM_BUCKETS),
     ] {
-        let nb = DEFAULT_NUM_BUCKETS;
         let padded = padded_sort_batch(batch, nb);
         let dy: Vec<f32> = (0..batch * out_dim)
             .map(|i| i as f32 * 0.017 - 0.9)
@@ -3000,27 +3060,16 @@ fn simple_act_grad_to_fp16_crelu_clamp_counter_counts_overflows()
     Ok(())
 }
 
-// =============================================================================
-// `--num-buckets` 可変 N (N ≤ MAX_SUPPORTED_NUM_BUCKETS = 9) を GPU/CPU で
-// exercise する parametrised test。既存テストは既定 N=9 で動かしているが、
-// kernel は `num_buckets` を runtime 引数で受けるため N ≤ 9 で同じ correctness
-// 不変条件 (`bucket_idx >= num_buckets` を silent skip、CPU と bit-equal) が
-// 成立する。本セクションでは `N ∈ {2, 4, 8, 9}` の主要 N で fwd / bwd_input /
-// bwd_weight / bias_grad を回し、host plumbing 経由で kernel が runtime N を
-// 正しく受け取れていることを確認する。
-// =============================================================================
-
-/// `--num-buckets` で実験的に使う想定の N 値。
-const NUM_BUCKETS_PARAM_VALUES: [usize; 4] = [2, 4, 8, 9];
+const NUM_BUCKETS_PARAM_VALUES: [usize; 7] = [2, 4, 8, 9, 16, 32, MAX_SUPPORTED_NUM_BUCKETS];
 
 #[test]
 fn dense_mm_fwd_bucket_matches_cpu_for_each_num_buckets() -> Result<(), Box<dyn std::error::Error>>
 {
     let (_ctx, module, stream) = open_module()?;
-    let batch = 13_usize;
     let in_dim = 30_usize;
     let out_dim = 32_usize;
     for &nb in &NUM_BUCKETS_PARAM_VALUES {
+        let batch = nb + 3;
         let x: Vec<f32> = (0..batch * in_dim).map(|i| i as f32 * 0.01 - 1.0).collect();
         let w: Vec<f32> = (0..nb * out_dim * in_dim)
             .map(|i| i as f32 * 0.0007 + 0.05)
@@ -3071,10 +3120,10 @@ fn dense_mm_fwd_bucket_matches_cpu_for_each_num_buckets() -> Result<(), Box<dyn 
 fn dense_mm_bwd_input_bucket_matches_cpu_for_each_num_buckets()
 -> Result<(), Box<dyn std::error::Error>> {
     let (_ctx, module, stream) = open_module()?;
-    let batch = 13_usize;
     let in_dim = 30_usize;
     let out_dim = 32_usize;
     for &nb in &NUM_BUCKETS_PARAM_VALUES {
+        let batch = nb + 3;
         let dy: Vec<f32> = (0..batch * out_dim)
             .map(|i| i as f32 * 0.013 - 0.4)
             .collect();
@@ -3123,10 +3172,10 @@ fn dense_mm_bwd_input_bucket_matches_cpu_for_each_num_buckets()
 fn dense_mm_bwd_weight_bucket_matches_cpu_for_each_num_buckets()
 -> Result<(), Box<dyn std::error::Error>> {
     let (_ctx, module, stream) = open_module()?;
-    let batch = 13_usize;
     let in_dim = 30_usize;
     let out_dim = 32_usize;
     for &nb in &NUM_BUCKETS_PARAM_VALUES {
+        let batch = nb + 3;
         let x: Vec<f32> = (0..batch * in_dim).map(|i| i as f32 * 0.01 - 1.0).collect();
         let dy: Vec<f32> = (0..batch * out_dim)
             .map(|i| i as f32 * 0.013 - 0.4)
@@ -3159,7 +3208,7 @@ fn dense_mm_bwd_weight_bucket_matches_cpu_for_each_num_buckets()
             }
         }?;
         stream.synchronize()?;
-        assert_close(
+        assert_close_rel(
             &format!("dense_mm_bwd_weight_bucket nb={nb}"),
             &dw_dev.to_host_vec(&stream)?,
             &dw_cpu,
@@ -3172,9 +3221,9 @@ fn dense_mm_bwd_weight_bucket_matches_cpu_for_each_num_buckets()
 #[test]
 fn bias_grad_bucket_matches_cpu_for_each_num_buckets() -> Result<(), Box<dyn std::error::Error>> {
     let (_ctx, module, stream) = open_module()?;
-    let batch = 13_usize;
     let out_dim = 32_usize;
     for &nb in &NUM_BUCKETS_PARAM_VALUES {
+        let batch = nb + 3;
         let dy: Vec<f32> = (0..batch * out_dim)
             .map(|i| i as f32 * 0.017 - 0.9)
             .collect();
@@ -3215,16 +3264,29 @@ const WRM_IN_OFFSET: f32 = 270.0;
 const WRM_TARGET_OFFSET: f32 = 270.0;
 const WRM_TARGET_SCALING: f32 = 380.0;
 
+fn jittered_blend(lambda: f64, sample_std: f32) -> WdlBlend {
+    WdlBlend {
+        lambda,
+        sample_std,
+        sample_key: step_key(0x7643_fab1_a010_d002, (1 << 40) + 17),
+        clamp: true,
+    }
+}
+
 /// `loss_wrm` の default 経路 (`extended=0`、二乗誤差) が CPU reference と一致する。
 #[test]
 fn loss_wrm_default_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
     let (_ctx, module, stream) = open_module()?;
     let out = vec![0.3_f32, -0.8, 2.5, -0.05];
     let score = vec![150.0_f32, -1200.0, 30.0, 5000.0];
-    let wdl = vec![1.0_f32, 0.0, 0.5, 1.0];
+    let wdl = vec![1.0_f32, 0.0, 0.5, nnue_train::dataloader::EVAL_ONLY_WDL];
     let b = out.len();
     let per_pos_norm = 1.0_f32 / b as f32;
-    for &(lambda, ignore_draws) in &[(0.0_f32, false), (0.7, true)] {
+    for (lambda, ignore_draws) in [
+        (0.0_f32.into(), false),
+        (0.7_f32.into(), true),
+        (jittered_blend(-0.05, 0.25), true),
+    ] {
         let mut dl_cpu = vec![0.0_f32; b];
         let mut loss_cpu = 0.0_f64;
         loss_wrm_cpu(
@@ -3262,7 +3324,8 @@ fn loss_wrm_default_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
                 kernel: loss_wrm, stream: stream, module: module, config: cfg_1d(b),
                 args: [
                     slice(out_dev), slice(score_dev), slice(wdl_dev), per_pos_norm,
-                    slice_mut(dl_dev), slice(loss_dev), lambda,
+                    slice_mut(dl_dev), slice(loss_dev), lambda.lambda, lambda.sample_std,
+                    lambda.sample_key, lambda.clamp as u32,
                     WRM_NNUE2SCORE, WRM_IN_SCALING, WRM_IN_OFFSET, WRM_TARGET_OFFSET, WRM_TARGET_SCALING,
                     2.0_f32, 0.0_f32, 0.0_f32, 0.5_f32, slice(sum_w_dev), 0_u32,
                     ignore_draws as u32, b as u32
@@ -3272,7 +3335,7 @@ fn loss_wrm_default_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
         stream.synchronize()?;
         // libdevice exp と std exp の差で grad は ~ulp レベルずれるため relative tolerance。
         assert_close_rel(
-            &format!("loss_wrm/default lambda={lambda} ignore_draws={ignore_draws} grad"),
+            &format!("loss_wrm/default lambda={lambda:?} ignore_draws={ignore_draws} grad"),
             &dl_dev.to_host_vec(&stream)?,
             &dl_cpu,
             1e-4,
@@ -3281,7 +3344,7 @@ fn loss_wrm_default_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
         let diff = (loss_gpu - loss_cpu).abs();
         assert!(
             diff <= 1e-4 * (1.0 + loss_cpu.abs()),
-            "loss_wrm/default lambda={lambda} ignore_draws={ignore_draws} loss: gpu={loss_gpu} cpu={loss_cpu} diff={diff}"
+            "loss_wrm/default lambda={lambda:?} ignore_draws={ignore_draws} loss: gpu={loss_gpu} cpu={loss_cpu} diff={diff}"
         );
     }
     Ok(())
@@ -3296,84 +3359,94 @@ fn loss_wrm_extended_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
     let (_ctx, module, stream) = open_module()?;
     let out = vec![0.4_f32, -1.1, 0.05, 2.0, -0.3, 1.2];
     let score = vec![300.0_f32, -700.0, 50.0, -2500.0, 1800.0, -40.0];
-    let wdl = vec![1.0_f32, 0.0, 0.5, 0.0, 1.0, 0.5];
+    let wdl = vec![
+        1.0_f32,
+        0.0,
+        0.5,
+        nnue_train::dataloader::EVAL_ONLY_WDL,
+        1.0,
+        0.5,
+    ];
     let b = out.len();
     let per_pos_norm = 1.0_f32 / b as f32;
-    let lambda = 0.0_f32;
-    let pow_exp = 2.5_f32;
-    let qp = 0.3_f32;
-    let w1 = 1.0_f32;
-    let w2 = 0.5_f32;
+    // lambda = 0 では score-only の分岐が欠けても結果が同じになるため、非ゼロでも比べる。
+    for lambda in [0.0_f32.into(), 0.7_f32.into(), jittered_blend(0.85, 0.25)] {
+        let pow_exp = 2.5_f32;
+        let qp = 0.3_f32;
+        let w1 = 1.0_f32;
+        let w2 = 0.5_f32;
 
-    let mut dl_cpu = vec![0.0_f32; b];
-    let mut loss_cpu = 0.0_f64;
-    loss_wrm_cpu(
-        &out,
-        &score,
-        &wdl,
-        &vec![per_pos_norm; b],
-        &mut dl_cpu,
-        &mut loss_cpu,
-        lambda,
-        WRM_NNUE2SCORE,
-        WRM_IN_SCALING,
-        WRM_IN_OFFSET,
-        WRM_TARGET_OFFSET,
-        WRM_TARGET_SCALING,
-        pow_exp,
-        qp,
-        w1,
-        w2,
-        true,
-        false,
-        b,
-    );
+        let mut dl_cpu = vec![0.0_f32; b];
+        let mut loss_cpu = 0.0_f64;
+        loss_wrm_cpu(
+            &out,
+            &score,
+            &wdl,
+            &vec![per_pos_norm; b],
+            &mut dl_cpu,
+            &mut loss_cpu,
+            lambda,
+            WRM_NNUE2SCORE,
+            WRM_IN_SCALING,
+            WRM_IN_OFFSET,
+            WRM_TARGET_OFFSET,
+            WRM_TARGET_SCALING,
+            pow_exp,
+            qp,
+            w1,
+            w2,
+            true,
+            false,
+            b,
+        );
 
-    let out_dev = DeviceBuffer::from_host(&stream, &out)?;
-    let score_dev = DeviceBuffer::from_host(&stream, &score)?;
-    let wdl_dev = DeviceBuffer::from_host(&stream, &wdl)?;
-    let mut dl_dev = DeviceBuffer::<f32>::zeroed(&stream, b)?;
-    let loss_dev = DeviceBuffer::<f64>::zeroed(&stream, 1)?;
-    let sum_w_dev = DeviceBuffer::<f64>::zeroed(&stream, 1)?;
-    unsafe {
-        // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-        // stream の完了を待つ同期点まで生存する device allocation。
-        cuda_launch! {
-            kernel: wrm_weight_sum, stream: stream, module: module, config: cfg_1d(b),
-            args: [
-                slice(score_dev), slice(sum_w_dev), w1, w2,
-                WRM_TARGET_OFFSET, WRM_TARGET_SCALING, b as u32
-            ]
-        }
-    }?;
-    unsafe {
-        // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-        // stream の完了を待つ同期点まで生存する device allocation。
-        cuda_launch! {
-            kernel: loss_wrm, stream: stream, module: module, config: cfg_1d(b),
-            args: [
-                slice(out_dev), slice(score_dev), slice(wdl_dev), per_pos_norm,
-                slice_mut(dl_dev), slice(loss_dev), lambda,
-                WRM_NNUE2SCORE, WRM_IN_SCALING, WRM_IN_OFFSET, WRM_TARGET_OFFSET, WRM_TARGET_SCALING,
-                pow_exp, qp, w1, w2, slice(sum_w_dev), 1_u32, 0_u32, b as u32
-            ]
-        }
-    }?;
-    stream.synchronize()?;
-    // exp / powf の libdevice 差が sigmoid → weight → Σw → 正規化と多段で乗るため
-    // relative tolerance を default 経路より少し緩める。
-    assert_close_rel(
-        "loss_wrm/extended grad",
-        &dl_dev.to_host_vec(&stream)?,
-        &dl_cpu,
-        2e-4,
-    );
-    let loss_gpu = loss_dev.to_host_vec(&stream)?[0];
-    let diff = (loss_gpu - loss_cpu).abs();
-    assert!(
-        diff <= 2e-4 * (1.0 + loss_cpu.abs()),
-        "loss_wrm/extended loss: gpu={loss_gpu} cpu={loss_cpu} diff={diff}"
-    );
+        let out_dev = DeviceBuffer::from_host(&stream, &out)?;
+        let score_dev = DeviceBuffer::from_host(&stream, &score)?;
+        let wdl_dev = DeviceBuffer::from_host(&stream, &wdl)?;
+        let mut dl_dev = DeviceBuffer::<f32>::zeroed(&stream, b)?;
+        let loss_dev = DeviceBuffer::<f64>::zeroed(&stream, 1)?;
+        let sum_w_dev = DeviceBuffer::<f64>::zeroed(&stream, 1)?;
+        unsafe {
+            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+            // stream の完了を待つ同期点まで生存する device allocation。
+            cuda_launch! {
+                kernel: wrm_weight_sum, stream: stream, module: module, config: cfg_1d(b),
+                args: [
+                    slice(score_dev), slice(sum_w_dev), w1, w2,
+                    WRM_TARGET_OFFSET, WRM_TARGET_SCALING, b as u32
+                ]
+            }
+        }?;
+        unsafe {
+            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+            // stream の完了を待つ同期点まで生存する device allocation。
+            cuda_launch! {
+                kernel: loss_wrm, stream: stream, module: module, config: cfg_1d(b),
+                args: [
+                    slice(out_dev), slice(score_dev), slice(wdl_dev), per_pos_norm,
+                    slice_mut(dl_dev), slice(loss_dev), lambda.lambda, lambda.sample_std,
+                    lambda.sample_key, lambda.clamp as u32,
+                    WRM_NNUE2SCORE, WRM_IN_SCALING, WRM_IN_OFFSET, WRM_TARGET_OFFSET, WRM_TARGET_SCALING,
+                    pow_exp, qp, w1, w2, slice(sum_w_dev), 1_u32, 0_u32, b as u32
+                ]
+            }
+        }?;
+        stream.synchronize()?;
+        // exp / powf の libdevice 差が sigmoid → weight → Σw → 正規化と多段で乗るため
+        // relative tolerance を default 経路より少し緩める。
+        assert_close_rel(
+            "loss_wrm/extended grad",
+            &dl_dev.to_host_vec(&stream)?,
+            &dl_cpu,
+            2e-4,
+        );
+        let loss_gpu = loss_dev.to_host_vec(&stream)?[0];
+        let diff = (loss_gpu - loss_cpu).abs();
+        assert!(
+            diff <= 2e-4 * (1.0 + loss_cpu.abs()),
+            "loss_wrm/extended loss: gpu={loss_gpu} cpu={loss_cpu} diff={diff}"
+        );
+    }
     Ok(())
 }
 
@@ -3390,7 +3463,7 @@ fn loss_wrm_default_multiblock_matches_cpu() -> Result<(), Box<dyn std::error::E
     let score: Vec<f32> = (0..b).map(|i| ((i % 401) as f32 - 200.0) * 5.0).collect();
     let wdl: Vec<f32> = (0..b).map(|i| (i % 3) as f32 * 0.5).collect();
     let per_pos_norm = 1.0_f32 / b as f32;
-    let lambda = 0.0_f32;
+    let lambda = WdlBlend::default();
 
     let mut dl_cpu = vec![0.0_f32; b];
     let mut loss_cpu = 0.0_f64;
@@ -3429,7 +3502,8 @@ fn loss_wrm_default_multiblock_matches_cpu() -> Result<(), Box<dyn std::error::E
             kernel: loss_wrm, stream: stream, module: module, config: cfg_1d(b),
             args: [
                 slice(out_dev), slice(score_dev), slice(wdl_dev), per_pos_norm,
-                slice_mut(dl_dev), slice(loss_dev), lambda,
+                slice_mut(dl_dev), slice(loss_dev), lambda.lambda, lambda.sample_std,
+                lambda.sample_key, lambda.clamp as u32,
                 WRM_NNUE2SCORE, WRM_IN_SCALING, WRM_IN_OFFSET, WRM_TARGET_OFFSET, WRM_TARGET_SCALING,
                 2.0_f32, 0.0_f32, 0.0_f32, 0.5_f32, slice(sum_w_dev), 0_u32, 0_u32, b as u32
             ]
@@ -3462,7 +3536,7 @@ fn loss_wrm_extended_multiblock_matches_cpu() -> Result<(), Box<dyn std::error::
     let score: Vec<f32> = (0..b).map(|i| ((i % 433) as f32 - 216.0) * 6.0).collect();
     let wdl: Vec<f32> = (0..b).map(|i| (i % 3) as f32 * 0.5).collect();
     let per_pos_norm = 1.0_f32 / b as f32;
-    let lambda = 0.0_f32;
+    let lambda = WdlBlend::default();
     let pow_exp = 2.5_f32;
     let qp = 0.3_f32;
     let w1 = 1.0_f32;
@@ -3516,7 +3590,8 @@ fn loss_wrm_extended_multiblock_matches_cpu() -> Result<(), Box<dyn std::error::
             kernel: loss_wrm, stream: stream, module: module, config: cfg_1d(b),
             args: [
                 slice(out_dev), slice(score_dev), slice(wdl_dev), per_pos_norm,
-                slice_mut(dl_dev), slice(loss_dev), lambda,
+                slice_mut(dl_dev), slice(loss_dev), lambda.lambda, lambda.sample_std,
+                lambda.sample_key, lambda.clamp as u32,
                 WRM_NNUE2SCORE, WRM_IN_SCALING, WRM_IN_OFFSET, WRM_TARGET_OFFSET, WRM_TARGET_SCALING,
                 pow_exp, qp, w1, w2, slice(sum_w_dev), 1_u32, 0_u32, b as u32
             ]
@@ -4513,6 +4588,37 @@ fn inverse_index_pipeline_fp16_matches_cpu() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+const MIRROR_THREAT_START: u32 = 128;
+// LayerStack's even boundary leaves the low bit free for the scale flag.
+const MIRROR_QAT_CASES: [(u32, u32, u16); 4] = [
+    (0, u32::MAX, 0),
+    (FT_QAT_PIECE_ONLY, u32::MAX, 127),
+    (MIRROR_THREAT_START, MIRROR_THREAT_START, 127),
+    (MIRROR_THREAT_START | 1, MIRROR_THREAT_START, 255),
+];
+
+fn ft_qat_half_reference(weights: &[f32], threat_start: u32, scale: u16) -> Vec<f32> {
+    let scale = f32::from(scale);
+    weights
+        .iter()
+        .enumerate()
+        .map(|(i, &w)| {
+            let forward = if scale == 0.0 {
+                w
+            } else {
+                let (min, max) = if i >= threat_start as usize {
+                    (-127, 127)
+                } else {
+                    (i16::MIN, i16::MAX)
+                };
+                let q = ((w * scale).round_ties_even() as i16).clamp(min, max);
+                f32::from(q) / scale
+            };
+            (forward as f16) as f32
+        })
+        .collect()
+}
+
 // -- cast_f32_to_f16 ------------------------------------------------------
 
 /// GPU の round-to-nearest f32→f16 変換が host の `as f16` cast と一致する。
@@ -4521,33 +4627,37 @@ fn inverse_index_pipeline_fp16_matches_cpu() -> Result<(), Box<dyn std::error::E
 fn cast_f32_to_f16_matches_host_cast() -> Result<(), Box<dyn std::error::Error>> {
     let (_ctx, module, stream) = open_module()?;
     let mut src = deterministic_floats(257, 9.0);
+    let boundary = MIRROR_THREAT_START as usize;
+    src[boundary - 1..=boundary].fill(1.75);
     src.extend_from_slice(&[70000.0, -70000.0, 65504.0, 1e-8, -1e-8, f32::NAN]);
     let n = src.len();
-    let (_, expected) = quantize_f16(&src);
+    for (qat, threat_start, scale) in MIRROR_QAT_CASES {
+        let expected = ft_qat_half_reference(&src, threat_start, scale);
 
-    let src_dev = DeviceBuffer::from_host(&stream, &src)?;
-    let mut dst_dev = DeviceBuffer::<f16>::zeroed(&stream, n)?;
-    unsafe {
-        // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-        // stream の完了を待つ同期点まで生存する device allocation。
-        cuda_launch! {
-            kernel: cast_f32_to_f16, stream: stream, module: module, config: cfg_1d(n),
-            args: [slice(src_dev), slice_mut(dst_dev), n as u32]
-        }
-    }?;
-    stream.synchronize()?;
-    let got: Vec<f32> = dst_dev
-        .to_host_vec(&stream)?
-        .iter()
-        .map(|&x| x as f32)
-        .collect();
-    // ±inf を含むため差分比較でなく値同値で比較する (NaN は payload 非規定なので
-    // is_nan のみ確認)。
-    for (i, (&g, &c)) in got.iter().zip(expected.iter()).enumerate() {
-        if c.is_nan() {
-            assert!(g.is_nan(), "cast_f32_to_f16[{i}]: cpu=NaN but gpu={g}");
-        } else {
-            assert_eq!(g, c, "cast_f32_to_f16[{i}]");
+        let src_dev = DeviceBuffer::from_host(&stream, &src)?;
+        let mut dst_dev = DeviceBuffer::<f16>::zeroed(&stream, n)?;
+        unsafe {
+            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+            // stream の完了を待つ同期点まで生存する device allocation。
+            cuda_launch! {
+                kernel: cast_f32_to_f16, stream: stream, module: module, config: cfg_1d(n),
+                args: [slice(src_dev), slice_mut(dst_dev), n as u32, qat]
+            }
+        }?;
+        stream.synchronize()?;
+        let got: Vec<f32> = dst_dev
+            .to_host_vec(&stream)?
+            .iter()
+            .map(|&x| x as f32)
+            .collect();
+        // ±inf を含むため差分比較でなく値同値で比較する (NaN は payload 非規定なので
+        // is_nan のみ確認)。
+        for (i, (&g, &c)) in got.iter().zip(expected.iter()).enumerate() {
+            if c.is_nan() {
+                assert!(g.is_nan(), "cast_f32_to_f16[{i}]: cpu=NaN but gpu={g}");
+            } else {
+                assert_eq!(g, c, "cast_f32_to_f16[{i}], QAT scale {scale}");
+            }
         }
     }
     Ok(())
@@ -5145,7 +5255,8 @@ fn radam_step_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
 fn radam_step_fp16_mirror_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
     let (_ctx, module, stream) = open_module()?;
     let n = 259_usize;
-    let (weights, m, v, grad) = radam_fixture(n);
+    let (mut weights, m, v, grad) = radam_fixture(n);
+    weights[n - 2..].copy_from_slice(&[1.75, -1.75]);
     let (step_size, denom) = radam_compute_step_size_denom(1000, BETA1, BETA2, N_SMA_THRESHOLD);
     let lr = 8.75e-4_f32;
     let decay = RANGER_DEFAULTS.decay;
@@ -5171,46 +5282,48 @@ fn radam_step_fp16_mirror_matches_cpu() -> Result<(), Box<dyn std::error::Error>
         n,
     );
 
-    let mut w_dev = DeviceBuffer::from_host(&stream, &weights)?;
-    let mut m_dev = DeviceBuffer::from_host(&stream, &m)?;
-    let mut v_dev = DeviceBuffer::from_host(&stream, &v)?;
-    let mut g_dev = DeviceBuffer::from_host(&stream, &grad)?;
-    let mut mirror_dev = DeviceBuffer::<f16>::zeroed(&stream, n)?;
-    unsafe {
-        // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-        // stream の完了を待つ同期点まで生存する device allocation。
-        cuda_launch! {
-            kernel: radam_step_fp16_mirror, stream: stream, module: module, config: cfg_1d(n),
-            args: [slice_mut(w_dev), slice_mut(m_dev), slice_mut(v_dev), slice_mut(g_dev),
-                   slice_mut(mirror_dev),
-                   lr, step_size, denom, decay, BETA1, BETA2, EPS,
-                   W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, n as u32]
-        }
-    }?;
-    stream.synchronize()?;
-    let w_gpu = w_dev.to_host_vec(&stream)?;
-    assert_close("radam_step_fp16_mirror weights", &w_gpu, &w_cpu, TOL);
-    assert_close(
-        "radam_step_fp16_mirror m",
-        &m_dev.to_host_vec(&stream)?,
-        &m_cpu,
-        TOL,
-    );
-    assert_close(
-        "radam_step_fp16_mirror v",
-        &v_dev.to_host_vec(&stream)?,
-        &v_cpu,
-        TOL,
-    );
-    // mirror は GPU 確定 weight の f16 量子化と同値のはず (GPU weight から host で
-    // 再量子化して比較、量子化器の差を排除)。
-    let mirror: Vec<f32> = mirror_dev
-        .to_host_vec(&stream)?
-        .iter()
-        .map(|&x| x as f32)
-        .collect();
-    let (_, w_gpu_q) = quantize_f16(&w_gpu);
-    assert_close("radam_step_fp16_mirror mirror", &mirror, &w_gpu_q, 0.0);
+    for (qat, threat_start, scale) in MIRROR_QAT_CASES {
+        let mut w_dev = DeviceBuffer::from_host(&stream, &weights)?;
+        let mut m_dev = DeviceBuffer::from_host(&stream, &m)?;
+        let mut v_dev = DeviceBuffer::from_host(&stream, &v)?;
+        let mut g_dev = DeviceBuffer::from_host(&stream, &grad)?;
+        let mut mirror_dev = DeviceBuffer::<f16>::zeroed(&stream, n)?;
+        unsafe {
+            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+            // stream の完了を待つ同期点まで生存する device allocation。
+            cuda_launch! {
+                kernel: radam_step_fp16_mirror, stream: stream, module: module, config: cfg_1d(n),
+                args: [slice_mut(w_dev), slice_mut(m_dev), slice_mut(v_dev), slice_mut(g_dev),
+                       slice_mut(mirror_dev),
+                       lr, step_size, denom, decay, BETA1, BETA2, EPS,
+                       W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, n as u32, qat]
+            }
+        }?;
+        stream.synchronize()?;
+        let w_gpu = w_dev.to_host_vec(&stream)?;
+        assert_close("radam_step_fp16_mirror weights", &w_gpu, &w_cpu, TOL);
+        assert_close(
+            "radam_step_fp16_mirror m",
+            &m_dev.to_host_vec(&stream)?,
+            &m_cpu,
+            TOL,
+        );
+        assert_close(
+            "radam_step_fp16_mirror v",
+            &v_dev.to_host_vec(&stream)?,
+            &v_cpu,
+            TOL,
+        );
+        // mirror は GPU 確定 weight の f16 量子化と同値のはず (GPU weight から host で
+        // 再量子化して比較、量子化器の差を排除)。
+        let mirror: Vec<f32> = mirror_dev
+            .to_host_vec(&stream)?
+            .iter()
+            .map(|&x| x as f32)
+            .collect();
+        let w_gpu_q = ft_qat_half_reference(&w_gpu, threat_start, scale);
+        assert_close("radam_step_fp16_mirror mirror", &mirror, &w_gpu_q, 0.0);
+    }
     Ok(())
 }
 
@@ -5376,7 +5489,8 @@ fn radam_step_f16state_matches_mimic() -> Result<(), Box<dyn std::error::Error>>
 fn radam_step_f16state_mirror_matches_mimic() -> Result<(), Box<dyn std::error::Error>> {
     let (_ctx, module, stream) = open_module()?;
     let n = 131_usize;
-    let (weights, m_h, v_h, grads) = f16state_fixture(n);
+    let (mut weights, m_h, v_h, grads) = f16state_fixture(n);
+    weights[n - 2..].copy_from_slice(&[1.75, -1.75]);
     let (step_size, denom) = radam_compute_step_size_denom(1000, BETA1, BETA2, N_SMA_THRESHOLD);
     let lr = 8.75e-4_f32;
     let decay = RANGER_DEFAULTS.decay;
@@ -5404,47 +5518,49 @@ fn radam_step_f16state_mirror_matches_mimic() -> Result<(), Box<dyn std::error::
         n,
     );
 
-    let mut w_dev = DeviceBuffer::from_host(&stream, &weights)?;
-    let mut m_dev = DeviceBuffer::from_host(&stream, &m_h)?;
-    let mut v_dev = DeviceBuffer::from_host(&stream, &v_h)?;
-    let mut g_dev = DeviceBuffer::from_host(&stream, &grads[0])?;
-    let mut mirror_dev = DeviceBuffer::<f16>::zeroed(&stream, n)?;
-    unsafe {
-        // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-        // stream の完了を待つ同期点まで生存する device allocation。
-        cuda_launch! {
-            kernel: radam_step_f16state_mirror, stream: stream, module: module, config: cfg_1d(n),
-            args: [slice_mut(w_dev), slice_mut(m_dev), slice_mut(v_dev), slice_mut(g_dev),
-                   slice_mut(mirror_dev),
-                   lr, step_size, denom, decay, BETA1, BETA2, EPS,
-                   W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX,
-                   FT_OPT_M_SCALE, FT_OPT_V_SCALE, n as u32]
-        }
-    }?;
-    stream.synchronize()?;
-    let w_gpu = w_dev.to_host_vec(&stream)?;
-    assert_close("radam_step_f16state_mirror weights", &w_gpu, &w_cpu, TOL);
-    let m_gpu: Vec<f32> = m_dev
-        .to_host_vec(&stream)?
-        .iter()
-        .map(|&x| x as f32)
-        .collect();
-    let m_exp: Vec<f32> = m_cpu.iter().map(|&x| x as f32).collect();
-    assert_close_rel("radam_step_f16state_mirror m", &m_gpu, &m_exp, 2e-3);
-    let v_gpu: Vec<f32> = v_dev
-        .to_host_vec(&stream)?
-        .iter()
-        .map(|&x| x as f32)
-        .collect();
-    let v_exp: Vec<f32> = v_cpu.iter().map(|&x| x as f32).collect();
-    assert_close_rel("radam_step_f16state_mirror v", &v_gpu, &v_exp, 2e-3);
-    let mirror: Vec<f32> = mirror_dev
-        .to_host_vec(&stream)?
-        .iter()
-        .map(|&x| x as f32)
-        .collect();
-    let (_, w_gpu_q) = quantize_f16(&w_gpu);
-    assert_close("radam_step_f16state_mirror mirror", &mirror, &w_gpu_q, 0.0);
+    for (qat, threat_start, scale) in MIRROR_QAT_CASES {
+        let mut w_dev = DeviceBuffer::from_host(&stream, &weights)?;
+        let mut m_dev = DeviceBuffer::from_host(&stream, &m_h)?;
+        let mut v_dev = DeviceBuffer::from_host(&stream, &v_h)?;
+        let mut g_dev = DeviceBuffer::from_host(&stream, &grads[0])?;
+        let mut mirror_dev = DeviceBuffer::<f16>::zeroed(&stream, n)?;
+        unsafe {
+            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+            // stream の完了を待つ同期点まで生存する device allocation。
+            cuda_launch! {
+                kernel: radam_step_f16state_mirror, stream: stream, module: module, config: cfg_1d(n),
+                args: [slice_mut(w_dev), slice_mut(m_dev), slice_mut(v_dev), slice_mut(g_dev),
+                       slice_mut(mirror_dev),
+                       lr, step_size, denom, decay, BETA1, BETA2, EPS,
+                       W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX,
+                       FT_OPT_M_SCALE, FT_OPT_V_SCALE, n as u32, qat]
+            }
+        }?;
+        stream.synchronize()?;
+        let w_gpu = w_dev.to_host_vec(&stream)?;
+        assert_close("radam_step_f16state_mirror weights", &w_gpu, &w_cpu, TOL);
+        let m_gpu: Vec<f32> = m_dev
+            .to_host_vec(&stream)?
+            .iter()
+            .map(|&x| x as f32)
+            .collect();
+        let m_exp: Vec<f32> = m_cpu.iter().map(|&x| x as f32).collect();
+        assert_close_rel("radam_step_f16state_mirror m", &m_gpu, &m_exp, 2e-3);
+        let v_gpu: Vec<f32> = v_dev
+            .to_host_vec(&stream)?
+            .iter()
+            .map(|&x| x as f32)
+            .collect();
+        let v_exp: Vec<f32> = v_cpu.iter().map(|&x| x as f32).collect();
+        assert_close_rel("radam_step_f16state_mirror v", &v_gpu, &v_exp, 2e-3);
+        let mirror: Vec<f32> = mirror_dev
+            .to_host_vec(&stream)?
+            .iter()
+            .map(|&x| x as f32)
+            .collect();
+        let w_gpu_q = ft_qat_half_reference(&w_gpu, threat_start, scale);
+        assert_close("radam_step_f16state_mirror mirror", &mirror, &w_gpu_q, 0.0);
+    }
     Ok(())
 }
 
@@ -5482,51 +5598,55 @@ fn ranger_lookahead_lerp_matches_cpu() -> Result<(), Box<dyn std::error::Error>>
 fn ranger_lookahead_lerp_fp16_mirror_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
     let (_ctx, module, stream) = open_module()?;
     let n = 257_usize;
-    let weights = deterministic_floats(n, 27.0);
-    let slow = deterministic_floats(n, 29.0);
+    let mut weights = deterministic_floats(n, 27.0);
+    let mut slow = deterministic_floats(n, 29.0);
+    slow[n - 2..].copy_from_slice(&[1.75, -1.75]);
+    weights[n - 2..].copy_from_slice(&[1.75, -1.75]);
     let mut w_cpu = weights.clone();
     let mut s_cpu = slow.clone();
     ranger_lookahead_lerp_cpu(&mut w_cpu, &mut s_cpu, RANGER_ALPHA, n);
 
-    let mut w_dev = DeviceBuffer::from_host(&stream, &weights)?;
-    let mut s_dev = DeviceBuffer::from_host(&stream, &slow)?;
-    let mut mirror_dev = DeviceBuffer::<f16>::zeroed(&stream, n)?;
-    unsafe {
-        // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-        // stream の完了を待つ同期点まで生存する device allocation。
-        cuda_launch! {
-            kernel: ranger_lookahead_lerp_fp16_mirror, stream: stream, module: module,
-            config: cfg_1d(n),
-            args: [slice_mut(w_dev), slice_mut(s_dev), slice_mut(mirror_dev),
-                   RANGER_ALPHA, n as u32]
-        }
-    }?;
-    stream.synchronize()?;
-    let w_gpu = w_dev.to_host_vec(&stream)?;
-    assert_close(
-        "ranger_lookahead_lerp_fp16_mirror weights",
-        &w_gpu,
-        &w_cpu,
-        TOL,
-    );
-    assert_close(
-        "ranger_lookahead_lerp_fp16_mirror slow",
-        &s_dev.to_host_vec(&stream)?,
-        &s_cpu,
-        TOL,
-    );
-    let mirror: Vec<f32> = mirror_dev
-        .to_host_vec(&stream)?
-        .iter()
-        .map(|&x| x as f32)
-        .collect();
-    let (_, w_gpu_q) = quantize_f16(&w_gpu);
-    assert_close(
-        "ranger_lookahead_lerp_fp16_mirror mirror",
-        &mirror,
-        &w_gpu_q,
-        0.0,
-    );
+    for (qat, threat_start, scale) in MIRROR_QAT_CASES {
+        let mut w_dev = DeviceBuffer::from_host(&stream, &weights)?;
+        let mut s_dev = DeviceBuffer::from_host(&stream, &slow)?;
+        let mut mirror_dev = DeviceBuffer::<f16>::zeroed(&stream, n)?;
+        unsafe {
+            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+            // stream の完了を待つ同期点まで生存する device allocation。
+            cuda_launch! {
+                kernel: ranger_lookahead_lerp_fp16_mirror, stream: stream, module: module,
+                config: cfg_1d(n),
+                args: [slice_mut(w_dev), slice_mut(s_dev), slice_mut(mirror_dev),
+                       RANGER_ALPHA, n as u32, qat]
+            }
+        }?;
+        stream.synchronize()?;
+        let w_gpu = w_dev.to_host_vec(&stream)?;
+        assert_close(
+            "ranger_lookahead_lerp_fp16_mirror weights",
+            &w_gpu,
+            &w_cpu,
+            TOL,
+        );
+        assert_close(
+            "ranger_lookahead_lerp_fp16_mirror slow",
+            &s_dev.to_host_vec(&stream)?,
+            &s_cpu,
+            TOL,
+        );
+        let mirror: Vec<f32> = mirror_dev
+            .to_host_vec(&stream)?
+            .iter()
+            .map(|&x| x as f32)
+            .collect();
+        let w_gpu_q = ft_qat_half_reference(&w_gpu, threat_start, scale);
+        assert_close(
+            "ranger_lookahead_lerp_fp16_mirror mirror",
+            &mirror,
+            &w_gpu_q,
+            0.0,
+        );
+    }
     Ok(())
 }
 
@@ -5636,7 +5756,13 @@ fn loss_wdl_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
     let (_ctx, module, stream) = open_module()?;
     let out = vec![0.3_f32, -0.8, 2.5, -0.05, 120.0];
     let score = vec![150.0_f32, -1200.0, 30.0, 5000.0, -45.0];
-    let wdl = vec![1.0_f32, 0.0, 0.5, 1.0, 0.0];
+    let wdl = vec![
+        1.0_f32,
+        0.0,
+        0.5,
+        nnue_train::dataloader::EVAL_ONLY_WDL,
+        0.0,
+    ];
     let b = out.len();
     let per_pos_norm = 1.0_f32 / b as f32;
     let scale = 1.0_f32 / 290.0;
@@ -5644,7 +5770,13 @@ fn loss_wdl_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
     let out_dev = DeviceBuffer::from_host(&stream, &out)?;
     let score_dev = DeviceBuffer::from_host(&stream, &score)?;
     let wdl_dev = DeviceBuffer::from_host(&stream, &wdl)?;
-    for &(lambda, ignore_draws) in &[(0.0_f32, false), (0.7, true), (1.0, false)] {
+    for (lambda, ignore_draws) in [
+        (0.0_f32.into(), false),
+        (0.7_f32.into(), true),
+        (1.0_f32.into(), false),
+        (jittered_blend(0.55, 0.25), true),
+        (jittered_blend(1.25, 0.0), false),
+    ] {
         let mut dl_cpu = vec![0.0_f32; b];
         let mut loss_cpu = 0.0_f64;
         loss_wdl_cpu(
@@ -5668,7 +5800,8 @@ fn loss_wdl_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
             cuda_launch! {
                 kernel: loss_wdl, stream: stream, module: module, config: cfg_1d(b),
                 args: [slice(out_dev), slice(score_dev), slice(wdl_dev), per_pos_norm,
-                       slice_mut(dl_dev), slice(loss_dev), lambda, scale,
+                       slice_mut(dl_dev), slice(loss_dev), lambda.lambda, lambda.sample_std,
+                       lambda.sample_key, lambda.clamp as u32, scale,
                        ignore_draws as u32, b as u32]
             }
         }?;
@@ -5676,7 +5809,7 @@ fn loss_wdl_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
         // libdevice exp と std exp の差で ~ulp レベルずれるため relative tolerance
         // (loss_wrm と同方針)。
         assert_close_rel(
-            &format!("loss_wdl/lambda={lambda} grad"),
+            &format!("loss_wdl/lambda={lambda:?} grad"),
             &dl_dev.to_host_vec(&stream)?,
             &dl_cpu,
             1e-4,
@@ -5685,7 +5818,7 @@ fn loss_wdl_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
         let diff = (loss_gpu - loss_cpu).abs();
         assert!(
             diff <= 1e-4 * (1.0 + loss_cpu.abs()),
-            "loss_wdl/lambda={lambda} loss: gpu={loss_gpu} cpu={loss_cpu} diff={diff}"
+            "loss_wdl/lambda={lambda:?} loss: gpu={loss_gpu} cpu={loss_cpu} diff={diff}"
         );
     }
     Ok(())
@@ -5696,52 +5829,53 @@ fn loss_wdl_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
 #[test]
 fn psqt_diff_sparse_fwd_inplace_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
     let (_ctx, module, stream) = open_module()?;
-    let (batch, max_active, nb, ft_in) = (12_usize, 4_usize, DEFAULT_NUM_BUCKETS, 11_usize);
-    let psqt_w = deterministic_floats(ft_in * nb, 33.0);
-    let (stm_indices, nnz) = sparse_indices_fixture_ragged(batch, max_active, ft_in, 0);
-    let (nstm_indices, _) = sparse_indices_fixture_ragged(batch, max_active, ft_in, 4);
-    // 全 9 bucket + `-1` / `>= nb` の invalid bucket (skip) を踏む。
-    let bucket_idx = bucket_idx_with_padding(batch, nb);
-    let net0 = deterministic_floats(batch, 37.0);
+    for nb in [9, 16, 32, MAX_SUPPORTED_NUM_BUCKETS] {
+        let (batch, max_active, ft_in) = (nb + 3, 4_usize, 11_usize);
+        let psqt_w = deterministic_floats(ft_in * nb, 33.0);
+        let (stm_indices, nnz) = sparse_indices_fixture_ragged(batch, max_active, ft_in, 0);
+        let (nstm_indices, _) = sparse_indices_fixture_ragged(batch, max_active, ft_in, 4);
+        let bucket_idx = bucket_idx_with_padding(batch, nb);
+        let net0 = deterministic_floats(batch, 37.0);
 
-    let mut net_cpu = net0.clone();
-    psqt_diff_sparse_fwd_inplace_cpu(
-        &psqt_w,
-        &stm_indices,
-        &nstm_indices,
-        &nnz,
-        &bucket_idx,
-        &mut net_cpu,
-        batch,
-        max_active,
-        nb,
-        ft_in,
-    );
+        let mut net_cpu = net0.clone();
+        psqt_diff_sparse_fwd_inplace_cpu(
+            &psqt_w,
+            &stm_indices,
+            &nstm_indices,
+            &nnz,
+            &bucket_idx,
+            &mut net_cpu,
+            batch,
+            max_active,
+            nb,
+            ft_in,
+        );
 
-    let w_dev = DeviceBuffer::from_host(&stream, &psqt_w)?;
-    let stm_dev = DeviceBuffer::from_host(&stream, &stm_indices)?;
-    let nstm_dev = DeviceBuffer::from_host(&stream, &nstm_indices)?;
-    let nnz_dev = DeviceBuffer::from_host(&stream, &nnz)?;
-    let bidx_dev = DeviceBuffer::from_host(&stream, &bucket_idx)?;
-    let mut net_dev = DeviceBuffer::from_host(&stream, &net0)?;
-    unsafe {
-        // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-        // stream の完了を待つ同期点まで生存する device allocation。
-        cuda_launch! {
-            kernel: psqt_diff_sparse_fwd_inplace, stream: stream, module: module,
-            config: cfg_1d(batch),
-            args: [slice(w_dev), slice(stm_dev), slice(nstm_dev), slice(nnz_dev),
-                   slice(bidx_dev), slice_mut(net_dev), batch as u32, max_active as u32,
-                   nb as u32, ft_in as u32]
-        }
-    }?;
-    stream.synchronize()?;
-    assert_close(
-        "psqt_diff_sparse_fwd_inplace",
-        &net_dev.to_host_vec(&stream)?,
-        &net_cpu,
-        TOL,
-    );
+        let w_dev = DeviceBuffer::from_host(&stream, &psqt_w)?;
+        let stm_dev = DeviceBuffer::from_host(&stream, &stm_indices)?;
+        let nstm_dev = DeviceBuffer::from_host(&stream, &nstm_indices)?;
+        let nnz_dev = DeviceBuffer::from_host(&stream, &nnz)?;
+        let bidx_dev = DeviceBuffer::from_host(&stream, &bucket_idx)?;
+        let mut net_dev = DeviceBuffer::from_host(&stream, &net0)?;
+        unsafe {
+            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+            // stream の完了を待つ同期点まで生存する device allocation。
+            cuda_launch! {
+                kernel: psqt_diff_sparse_fwd_inplace, stream: stream, module: module,
+                config: cfg_1d(batch),
+                args: [slice(w_dev), slice(stm_dev), slice(nstm_dev), slice(nnz_dev),
+                       slice(bidx_dev), slice_mut(net_dev), batch as u32, max_active as u32,
+                       nb as u32, ft_in as u32]
+            }
+        }?;
+        stream.synchronize()?;
+        assert_close(
+            "psqt_diff_sparse_fwd_inplace",
+            &net_dev.to_host_vec(&stream)?,
+            &net_cpu,
+            TOL,
+        );
+    }
     Ok(())
 }
 
@@ -5750,58 +5884,60 @@ fn psqt_diff_sparse_fwd_inplace_matches_cpu() -> Result<(), Box<dyn std::error::
 #[test]
 fn psqt_diff_sparse_bwd_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
     let (_ctx, module, stream) = open_module()?;
-    let (batch, max_active, nb, ft_in) = (12_usize, 4_usize, DEFAULT_NUM_BUCKETS, 11_usize);
-    let dnet = deterministic_floats(batch, 41.0);
-    let (mut stm_indices, nnz) = sparse_indices_fixture_ragged(batch, max_active, ft_in, 0);
-    let (mut nstm_indices, _) = sparse_indices_fixture_ragged(batch, max_active, ft_in, 4);
-    let bucket_idx = bucket_idx_with_padding(batch, nb);
-    // 実長超 slot を範囲内 index で汚す (全幅走査すると勾配が変わる)。
-    for bi in 0..batch {
-        for ni in nnz[bi] as usize..max_active {
-            stm_indices[bi * max_active + ni] = ((bi + ni + 1) % ft_in) as i32;
-            nstm_indices[bi * max_active + ni] = ((bi + ni + 2) % ft_in) as i32;
+    for nb in [9, 16, 32, MAX_SUPPORTED_NUM_BUCKETS] {
+        let (batch, max_active, ft_in) = (nb + 3, 4_usize, 11_usize);
+        let dnet = deterministic_floats(batch, 41.0);
+        let (mut stm_indices, nnz) = sparse_indices_fixture_ragged(batch, max_active, ft_in, 0);
+        let (mut nstm_indices, _) = sparse_indices_fixture_ragged(batch, max_active, ft_in, 4);
+        let bucket_idx = bucket_idx_with_padding(batch, nb);
+        // 実長超 slot を範囲内 index で汚す (全幅走査すると勾配が変わる)。
+        for bi in 0..batch {
+            for ni in nnz[bi] as usize..max_active {
+                stm_indices[bi * max_active + ni] = ((bi + ni + 1) % ft_in) as i32;
+                nstm_indices[bi * max_active + ni] = ((bi + ni + 2) % ft_in) as i32;
+            }
         }
+
+        let mut grad_cpu = vec![0.0_f32; ft_in * nb];
+        psqt_diff_sparse_bwd_cpu(
+            &dnet,
+            &stm_indices,
+            &nstm_indices,
+            &nnz,
+            &bucket_idx,
+            &mut grad_cpu,
+            batch,
+            max_active,
+            nb,
+            ft_in,
+        );
+
+        let dnet_dev = DeviceBuffer::from_host(&stream, &dnet)?;
+        let stm_dev = DeviceBuffer::from_host(&stream, &stm_indices)?;
+        let nstm_dev = DeviceBuffer::from_host(&stream, &nstm_indices)?;
+        let nnz_dev = DeviceBuffer::from_host(&stream, &nnz)?;
+        let bidx_dev = DeviceBuffer::from_host(&stream, &bucket_idx)?;
+        let grad_dev = DeviceBuffer::<f32>::zeroed(&stream, ft_in * nb)?;
+        unsafe {
+            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+            // stream の完了を待つ同期点まで生存する device allocation。
+            cuda_launch! {
+                kernel: psqt_diff_sparse_bwd, stream: stream, module: module,
+                config: cfg_1d(batch * max_active),
+                args: [slice(dnet_dev), slice(stm_dev), slice(nstm_dev), slice(nnz_dev),
+                       slice(bidx_dev), slice(grad_dev), batch as u32, max_active as u32,
+                       nb as u32, ft_in as u32]
+            }
+        }?;
+        stream.synchronize()?;
+        // ±0.5*dnet の atomic scatter は加算順非決定 → relative tolerance。
+        assert_close_rel(
+            "psqt_diff_sparse_bwd (実長超のゴミを無視)",
+            &grad_dev.to_host_vec(&stream)?,
+            &grad_cpu,
+            TOL,
+        );
     }
-
-    let mut grad_cpu = vec![0.0_f32; ft_in * nb];
-    psqt_diff_sparse_bwd_cpu(
-        &dnet,
-        &stm_indices,
-        &nstm_indices,
-        &nnz,
-        &bucket_idx,
-        &mut grad_cpu,
-        batch,
-        max_active,
-        nb,
-        ft_in,
-    );
-
-    let dnet_dev = DeviceBuffer::from_host(&stream, &dnet)?;
-    let stm_dev = DeviceBuffer::from_host(&stream, &stm_indices)?;
-    let nstm_dev = DeviceBuffer::from_host(&stream, &nstm_indices)?;
-    let nnz_dev = DeviceBuffer::from_host(&stream, &nnz)?;
-    let bidx_dev = DeviceBuffer::from_host(&stream, &bucket_idx)?;
-    let grad_dev = DeviceBuffer::<f32>::zeroed(&stream, ft_in * nb)?;
-    unsafe {
-        // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-        // stream の完了を待つ同期点まで生存する device allocation。
-        cuda_launch! {
-            kernel: psqt_diff_sparse_bwd, stream: stream, module: module,
-            config: cfg_1d(batch * max_active),
-            args: [slice(dnet_dev), slice(stm_dev), slice(nstm_dev), slice(nnz_dev),
-                   slice(bidx_dev), slice(grad_dev), batch as u32, max_active as u32,
-                   nb as u32, ft_in as u32]
-        }
-    }?;
-    stream.synchronize()?;
-    // ±0.5*dnet の atomic scatter は加算順非決定 → relative tolerance。
-    assert_close_rel(
-        "psqt_diff_sparse_bwd (実長超のゴミを無視)",
-        &grad_dev.to_host_vec(&stream)?,
-        &grad_cpu,
-        TOL,
-    );
     Ok(())
 }
 
@@ -5824,8 +5960,8 @@ fn layerstack_raw_ckpt_roundtrip(with_psqt: bool) -> Result<(), Box<dyn std::err
     // grid y 軸単位である 128 の最小値で、buffer 容量を test 向けに抑える。
     let feature_set = FeatureSet::HalfKp.spec();
     let ft_out = 128;
-    let psqt_init: Option<Vec<f32>> =
-        with_psqt.then(|| deterministic_floats(feature_set.ft_in() * DEFAULT_NUM_BUCKETS, 7.0));
+    let psqt_init: Option<Vec<f32>> = with_psqt
+        .then(|| deterministic_floats(feature_set.ft_in() * MAX_SUPPORTED_NUM_BUCKETS, 7.0));
     let new_trainer = || -> Result<GpuTrainer, Box<dyn std::error::Error>> {
         GpuTrainer::new(
             &ctx,
@@ -5833,7 +5969,8 @@ fn layerstack_raw_ckpt_roundtrip(with_psqt: bool) -> Result<(), Box<dyn std::err
             ft_out,
             DEFAULT_L1_OUT,
             DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
+            nnue_format::LayerStackHead::SplitSkip,
+            MAX_SUPPORTED_NUM_BUCKETS,
             nnue_train::dataloader::BucketMode::ProgressKpAbs,
             PrecisionFlags::default(),
             feature_set,
@@ -5846,12 +5983,39 @@ fn layerstack_raw_ckpt_roundtrip(with_psqt: bool) -> Result<(), Box<dyn std::err
     };
 
     let mut saver = new_trainer()?;
+    let high_buckets = [MAX_SUPPORTED_NUM_BUCKETS / 2, MAX_SUPPORTED_NUM_BUCKETS - 1];
+    let mut batch = BatchData::smoke_dummy(SMOKE_BATCH, feature_set);
+    for (row, bucket) in high_buckets.into_iter().enumerate() {
+        batch.bucket_idx[row] = bucket as i32;
+        batch.score[row] = 200.0;
+        batch.wdl[row] = 1.0;
+    }
     // Ranger lookahead の lerp (`step % k == 0`) を 1 回踏ませて slow weight も
     // 非零にする (k = RANGER_K)。
-    let batch = BatchData::smoke_dummy(SMOKE_BATCH, feature_set);
     for _ in 0..RANGER_K {
         let loss = saver.step(&batch.as_ref(), 1e-3, WDL_LAMBDA, SMOKE_LOSS_SIGMOID)?;
         assert!(loss.is_finite(), "training step loss must be finite");
+    }
+
+    // The output bias starts at zero and receives the loss gradient even if hidden units are inactive.
+    let (w, m, v, slow) = saver
+        .raw_ckpt_group_sources()
+        .into_iter()
+        .find(|group| group.name == "l3_b")
+        .expect("missing output bias checkpoint group")
+        .to_host(&stream)?;
+    for bucket in high_buckets {
+        for (label, value) in [
+            ("w", w[bucket]),
+            ("m", m[bucket]),
+            ("v", v[bucket]),
+            ("slow", slow[bucket]),
+        ] {
+            assert!(
+                value.is_finite() && value != 0.0,
+                "output bias {label} for bucket {bucket} must be finite and nonzero after training"
+            );
+        }
     }
 
     let suffix = if with_psqt { "psqt" } else { "nopsqt" };
@@ -5866,8 +6030,31 @@ fn layerstack_raw_ckpt_roundtrip(with_psqt: bool) -> Result<(), Box<dyn std::err
         Some(42),
     )?;
 
+    let device_ptrs = |trainer: &GpuTrainer| -> Vec<u64> {
+        trainer
+            .raw_ckpt_group_sources()
+            .iter()
+            .flat_map(|g| match &g.bufs {
+                crate::ckpt::RawCkptGroupBufs::Uniform { w, m, v, slow } => [
+                    w.cu_deviceptr(),
+                    m.cu_deviceptr(),
+                    v.cu_deviceptr(),
+                    slow.cu_deviceptr(),
+                ],
+                crate::ckpt::RawCkptGroupBufs::FtMoment { w, m, v, slow } => [
+                    w.cu_deviceptr(),
+                    m.cu_deviceptr(),
+                    v.cu_deviceptr(),
+                    slow.cu_deviceptr(),
+                ],
+            })
+            .collect()
+    };
+
     let mut loader = new_trainer()?;
-    let (superbatch, producer, lr_horizon) = loader.load_raw_checkpoint(&path)?;
+    let ptrs_before_load = device_ptrs(&loader);
+    let (superbatch, producer, lr_horizon) = loader.load_raw_checkpoint(&path, false)?;
+    assert_eq!(device_ptrs(&loader), ptrs_before_load);
     assert_eq!(superbatch, 3);
     assert_eq!(producer.run_id.as_deref(), Some("roundtrip-test"));
     assert_eq!(lr_horizon, Some(42));
@@ -5964,6 +6151,7 @@ fn simple_trainer_ft_factorize_end_to_end() -> Result<(), Box<dyn std::error::Er
                 ft_fp16_out: false,
                 fp16_opt_state: false,
                 tf32: false,
+                ft_state_host: false,
             },
         ),
         (
@@ -5973,6 +6161,7 @@ fn simple_trainer_ft_factorize_end_to_end() -> Result<(), Box<dyn std::error::Er
                 ft_fp16_out: true,
                 fp16_opt_state: true,
                 tf32: true,
+                ft_state_host: false,
             },
         ),
     ];
@@ -6142,12 +6331,12 @@ fn simple_ft_factorize_resume_rejects_on_off_mismatch() -> Result<(), Box<dyn st
 
     // factorize checkpoint を非 factorize trainer に load → reject。
     assert!(
-        mk(base_id)?.load_raw_checkpoint(&fac_path).is_err(),
+        mk(base_id)?.load_raw_checkpoint(&fac_path, false).is_err(),
         "loading a factorized checkpoint into a non-factorized trainer must be rejected"
     );
     // 非 factorize checkpoint を factorize trainer に load → reject。
     assert!(
-        mk(fac_id)?.load_raw_checkpoint(&base_path).is_err(),
+        mk(fac_id)?.load_raw_checkpoint(&base_path, false).is_err(),
         "loading a non-factorized checkpoint into a factorized trainer must be rejected"
     );
 
@@ -6328,7 +6517,8 @@ fn simple_optimizer_kinds_drive_expected_decay_trajectory() -> Result<(), Box<dy
             // CPU 参照: kernel と同じ f32 演算順序で decay 係数を 1 step ずつ適用する。
             let mut factor = 1.0_f32;
             for step in 1..=steps {
-                let (step_size, _denom) = kind.step_size_denom(step, BETA2, N_SMA_THRESHOLD);
+                let (step_size, _denom) =
+                    kind.step_size_denom(step, kind.default_beta1(), BETA2, N_SMA_THRESHOLD);
                 factor *= 1.0_f32 - decay * (lr * step_size);
             }
             for (i, (&g, &w)) in got.iter().zip(&w0).enumerate() {
@@ -6410,8 +6600,8 @@ fn simple_beta1_follows_optimizer_kind() -> Result<(), Box<dyn std::error::Error
         ),
     ];
 
-    let c_ranger = 1.0_f32 - OptimizerKind::Ranger.beta1();
-    let c_radam = 1.0_f32 - OptimizerKind::RAdam.beta1();
+    let c_ranger = 1.0_f32 - OptimizerKind::Ranger.default_beta1();
+    let c_radam = 1.0_f32 - OptimizerKind::RAdam.default_beta1();
 
     for (label, precision, tol) in precisions {
         let mut ft_moments: Vec<(OptimizerKind, Vec<f32>)> = Vec::new();
@@ -6472,6 +6662,105 @@ fn simple_beta1_follows_optimizer_kind() -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
+/// `--beta1` の上書きが Simple の全 FT kernel variant と dense の kernel に届くことを、
+/// lr=0 の 1 step 後の 1st moment で確認する。beta1=0.9 に上書きした ranger と既定の
+/// radam は、lookahead が step 6 まで発火しないので m が一致する。beta1=0.5 の radam は
+/// `m = 0.5 * g` で既定 radam (`m = 0.1 * g`) の 5 倍になる。
+#[test]
+fn simple_beta1_override_reaches_the_kernels() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::trainer_simple::SimpleGpuTrainer;
+    use nnue_format::{SimpleActivation, SimpleId};
+    use nnue_train::init::SimpleInit;
+    use shogi_features::FeatureSet;
+
+    let ctx = CudaContext::new(0)?;
+    let init = SimpleInit::default_uniform();
+    let id = SimpleId {
+        feature_set: FeatureSet::HalfKp.spec(),
+        activation: SimpleActivation::CReLU,
+        ft_out: 256,
+        l1_out: 32,
+        l2_out: 32,
+    };
+    let mut batch = BatchData::smoke_dummy(SMOKE_BATCH, id.feature_set);
+    for s in batch.score.iter_mut() {
+        *s = 200.0;
+    }
+    let precisions = [
+        ("f32", PrecisionFlags::default(), 1e-4_f32),
+        (
+            "ft_fp16",
+            PrecisionFlags {
+                ft_fp16: true,
+                ..PrecisionFlags::default()
+            },
+            1e-4,
+        ),
+        (
+            "fp16_opt_state",
+            PrecisionFlags {
+                fp16_opt_state: true,
+                ..PrecisionFlags::default()
+            },
+            1e-2,
+        ),
+        (
+            "ft_fp16+fp16_opt_state",
+            PrecisionFlags {
+                ft_fp16: true,
+                fp16_opt_state: true,
+                ..PrecisionFlags::default()
+            },
+            1e-2,
+        ),
+    ];
+    let cases = [
+        (OptimizerKind::RAdam, None, 1.0_f32),
+        (OptimizerKind::Ranger, Some(0.9_f32), 1.0),
+        (OptimizerKind::RAdam, Some(0.5), 5.0),
+    ];
+
+    for (label, precision, tol) in precisions {
+        let mut moments = Vec::new();
+        for (kind, beta1, _) in cases {
+            let mut trainer = SimpleGpuTrainer::new(
+                &ctx,
+                SMOKE_BATCH,
+                id,
+                kind,
+                0.0,
+                None,
+                16,
+                precision,
+                &init,
+            )?;
+            trainer.beta1_override = beta1;
+            let loss = trainer.step(&batch.as_ref(), 0.0, 0.0, SMOKE_LOSS_SIGMOID)?;
+            assert!(loss.is_finite(), "{label}/{kind:?}: loss must be finite");
+            moments.push((trainer.ft_w_m_to_host()?, trainer.l1_w_m_to_host()?));
+        }
+        let (base_ft, base_l1) = &moments[0];
+        for (case, (ft, l1)) in cases.iter().zip(&moments).skip(1) {
+            let (kind, beta1, ratio) = *case;
+            for (tensor, base, got) in [("ft_w", base_ft, ft), ("l1_w", base_l1, l1)] {
+                if tensor == "l1_w" && label != "f32" {
+                    continue;
+                }
+                let max_abs = base.iter().fold(0.0_f32, |a, &x| a.max(x.abs()));
+                assert!(max_abs > 0.0, "{label}: {tensor} grads must be non-trivial");
+                for (i, (&g, &b)) in got.iter().zip(base).enumerate() {
+                    assert!(
+                        (g - b * ratio).abs() <= max_abs * ratio * tol,
+                        "{label} {kind:?} beta1={beta1:?} {tensor} m[{i}]: got {g}, \
+                         default radam {b}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Simple トレーナ実体を lr>0 の 1 step で駆動し、`denom` が種別どおり kernel に
 /// 届くことを weight 更新式で確認する。step 1 では radam (rectified schedule) は
 /// n_sma が閾値未満で `denom=0` → `w -= rate * m`、adamw は `denom=1` →
@@ -6518,14 +6807,15 @@ fn simple_denom_follows_optimizer_kind() -> Result<(), Box<dyn std::error::Error
         let w1 = trainer.l1_w_to_host()?;
         let m = trainer.l1_w_m_to_host()?;
 
-        let (step_size, denom) = kind.step_size_denom(1, BETA2, N_SMA_THRESHOLD);
+        let (step_size, denom) =
+            kind.step_size_denom(1, kind.default_beta1(), BETA2, N_SMA_THRESHOLD);
         let rate = lr * step_size;
         let max_abs_w = w0.iter().fold(0.0_f32, |a, &x| a.max(x.abs()));
         let mut updated = 0usize;
         for i in 0..w0.len() {
             let mut val = m[i];
             if denom != 0 {
-                let g = m[i] / (1.0_f32 - kind.beta1());
+                let g = m[i] / (1.0_f32 - kind.default_beta1());
                 let v = (1.0_f32 - BETA2) * g * g;
                 val /= v.sqrt() + EPS;
             }
@@ -6589,7 +6879,8 @@ fn layerstack_lookahead_and_beta1_follow_optimizer_kind() -> Result<(), Box<dyn 
             128,
             DEFAULT_L1_OUT,
             DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
+            nnue_format::LayerStackHead::SplitSkip,
+            9,
             nnue_train::dataloader::BucketMode::ProgressKpAbs,
             PrecisionFlags::default(),
             feature_set,
@@ -6641,14 +6932,143 @@ fn layerstack_lookahead_and_beta1_follow_optimizer_kind() -> Result<(), Box<dyn 
             "l3_b m[{i}]: adamw {ma} vs radam {md} (both beta1=0.9)"
         );
     }
-    let c_ranger = 1.0_f32 - OptimizerKind::Ranger.beta1().powi(RANGER_K as i32);
-    let c_radam = 1.0_f32 - OptimizerKind::RAdam.beta1().powi(RANGER_K as i32);
+    let c_ranger = 1.0_f32 - OptimizerKind::Ranger.default_beta1().powi(RANGER_K as i32);
+    let c_radam = 1.0_f32 - OptimizerKind::RAdam.default_beta1().powi(RANGER_K as i32);
     for (i, (&mr, &md)) in m_ranger.iter().zip(m_radam).enumerate() {
         let lhs = mr * c_radam;
         let rhs = md * c_ranger;
         assert!(
             (lhs - rhs).abs() <= max_abs * c_radam * 1e-5,
             "l3_b m[{i}]: ranger {mr} vs radam {md} violate the (1 - beta1^6) ratio"
+        );
+    }
+    Ok(())
+}
+
+/// `--beta1` の上書きが LayerStack の optimizer に届くことを確認する。lr=0 で
+/// RANGER_K step 駆動すると m は `(1 - beta1^6) * g` に閉じるので、beta1=0.9 に
+/// 上書きした ranger は既定の radam と、beta1=0.99 に上書きした radam は既定の
+/// ranger と m が一致する。上書きしても lookahead の有無は種別のまま変わらない。
+#[test]
+fn layerstack_beta1_override_reaches_the_optimizer() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::trainer_layerstack::{GpuTrainer, OptimGroupConfig};
+    use nnue_train::init::LayerStackInit;
+    use shogi_features::FeatureSet;
+
+    let ctx = CudaContext::new(0)?;
+    let feature_set = FeatureSet::HalfKp.spec();
+    let mut batch = BatchData::smoke_dummy(SMOKE_BATCH, feature_set);
+    for s in batch.score.iter_mut() {
+        *s = 200.0;
+    }
+    let mut runs: Vec<(Vec<f32>, bool)> = Vec::new();
+    for (kind, beta1) in [
+        (OptimizerKind::RAdam, None),
+        (OptimizerKind::Ranger, None),
+        (OptimizerKind::Ranger, Some(0.9_f32)),
+        (OptimizerKind::RAdam, Some(0.99_f32)),
+    ] {
+        let mut trainer = GpuTrainer::new(
+            &ctx,
+            SMOKE_BATCH,
+            128,
+            DEFAULT_L1_OUT,
+            DEFAULT_L2_OUT,
+            nnue_format::LayerStackHead::SplitSkip,
+            9,
+            nnue_train::dataloader::BucketMode::ProgressKpAbs,
+            PrecisionFlags::default(),
+            feature_set,
+            kind,
+            OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
+            None,
+            None,
+            &LayerStackInit::default_uniform(),
+        )?;
+        trainer.beta1_override = beta1;
+        let w0 = trainer.to_layerstack_weights()?;
+        for _ in 0..RANGER_K {
+            let loss = trainer.step(&batch.as_ref(), 0.0, 0.0, SMOKE_LOSS_SIGMOID)?;
+            assert!(loss.is_finite(), "{kind:?}: loss must be finite");
+        }
+        let unchanged = trainer.to_layerstack_weights()?.l1_w == w0.l1_w;
+        runs.push((trainer.l3_b_m_to_host()?, unchanged));
+    }
+    let [
+        (radam, _),
+        (ranger, _),
+        (ranger_09, ranger_09_unchanged),
+        (radam_099, radam_099_unchanged),
+    ] = <[(Vec<f32>, bool); 4]>::try_from(runs).expect("four runs");
+    assert!(
+        !ranger_09_unchanged,
+        "ranger keeps its lookahead lerp under --beta1"
+    );
+    assert!(
+        radam_099_unchanged,
+        "radam stays without lookahead under --beta1"
+    );
+
+    let max_abs = radam.iter().fold(0.0_f32, |a, &x| a.max(x.abs()));
+    assert!(
+        max_abs > 0.0,
+        "l3_b grads must be non-trivial for the m check"
+    );
+    for (label, got, expected) in [
+        ("ranger beta1=0.9 vs radam", &ranger_09, &radam),
+        ("radam beta1=0.99 vs ranger", &radam_099, &ranger),
+    ] {
+        for (i, (&g, &e)) in got.iter().zip(expected).enumerate() {
+            assert!(
+                (g - e).abs() <= max_abs * 1e-5,
+                "{label} l3_b m[{i}]: got {g} exp {e}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn corrected_adamw_step_matches_unbiased_cpu_reference() -> Result<(), Box<dyn std::error::Error>> {
+    let (_ctx, module, stream) = open_module()?;
+    for step in [1_u64, 13] {
+        let n = 259;
+        let weights = vec![0.4_f32; n];
+        let mean = vec![0.00001_f32; n];
+        let variance = vec![1e-10_f32; n];
+        let gradients = vec![0.0001_f32; n];
+        let (lr, decay, eps) = (0.03_f32, 0.2_f32, 1e-4_f32);
+        let beta1 = OptimizerKind::AdamW.default_beta1();
+        let (step_size, denom, epsilon, decay_mult) =
+            OptimizerKind::AdamW.kernel_scalars(step, beta1, BETA2, N_SMA_THRESHOLD, eps, true);
+        let kernel_decay = decay * decay_mult;
+        let mut w = DeviceBuffer::from_host(&stream, &weights)?;
+        let mut m = DeviceBuffer::from_host(&stream, &mean)?;
+        let mut v = DeviceBuffer::from_host(&stream, &variance)?;
+        let mut g = DeviceBuffer::from_host(&stream, &gradients)?;
+        // SAFETY: all four allocations contain n elements and remain alive until synchronization.
+        unsafe {
+            cuda_launch! {
+                kernel: radam_step, stream: stream, module: module, config: cfg_1d(n),
+                args: [slice_mut(w), slice_mut(m), slice_mut(v), slice_mut(g),
+                    lr, step_size, denom, kernel_decay, beta1, BETA2, epsilon,
+                    W_CLAMP_QUANT_MIN, W_CLAMP_QUANT_MAX, n as u32]
+            }
+        }?;
+        stream.synchronize()?;
+        let b1 = f64::from(beta1);
+        let b2 = f64::from(BETA2);
+        let m_hat = (b1 * f64::from(mean[0]) + (1.0 - b1) * f64::from(gradients[0]))
+            / (1.0 - b1.powf(step as f64));
+        let v_hat = (b2 * f64::from(variance[0]) + (1.0 - b2) * f64::from(gradients[0]).powi(2))
+            / (1.0 - b2.powf(step as f64));
+        let expected = f64::from(weights[0]) * (1.0 - f64::from(lr) * f64::from(decay))
+            - f64::from(lr) * m_hat / (v_hat.sqrt() + f64::from(eps));
+        assert_close(
+            "corrected AdamW",
+            &w.to_host_vec(&stream)?,
+            &vec![expected as f32; n],
+            2e-6,
         );
     }
     Ok(())

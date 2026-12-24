@@ -1,8 +1,75 @@
-use gpu_runtime::{CudaContext, CudaEvent, CudaStream, DeviceBuffer, LaunchConfig};
+use std::sync::Arc;
+
+use gpu_runtime::{
+    CudaContext, CudaEvent, CudaModule, CudaStream, DeviceBuffer, LaunchConfig, cuda_launch,
+};
+use nnue_format::layerstack_weights::FtQa;
 use nnue_train::dataloader::Batch;
 use shogi_features::FeatureSetSpec;
 
 use crate::kernel_module::*;
+#[cfg(feature = "oxide")]
+use crate::kernels::*;
+
+pub(crate) const FT_QAT_PIECE_ONLY: u32 = u32::MAX;
+
+pub(crate) fn copy_ft_qat(
+    stream: &Arc<CudaStream>,
+    module: &Arc<CudaModule>,
+    source: &DeviceBuffer<f32>,
+    destination: &DeviceBuffer<f32>,
+    threat_start: usize,
+    ft_qa: FtQa,
+) -> Result<(), Box<dyn std::error::Error>> {
+    debug_assert_eq!(source.len(), destination.len());
+    let mut config = cfg_1d(1);
+    config.grid_dim.0 = u32::try_from(source.len().max(1).div_ceil(config.block_dim.0 as usize))?;
+    let qat_boundary = threat_start as u64 | (u64::from(ft_qa == FtQa::Qa255) << 63);
+    // SAFETY: source and destination are separate live allocations of the same size.
+    unsafe {
+        cuda_launch! {
+            kernel: ft_qat_copy, stream: stream, module: module, config: config,
+            args: [slice(source), slice(destination), qat_boundary]
+        }
+    }?;
+    Ok(())
+}
+
+pub(crate) fn round_ft_for_export(weights: &mut [f32], bias: &mut [f32], ft_qa: FtQa) {
+    let qa = ft_qa.scale() as f32;
+    // Snap the export snapshot before the format-specific writer applies its integer bounds.
+    for value in weights.iter_mut().chain(bias) {
+        *value = (*value * qa).round_ties_even() / qa;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ft_qat_export_preserves_ties_and_format_bounds() -> std::io::Result<()> {
+    use nnue_format::LayerStackWeights;
+    use shogi_features::{FeatureSet, ThreatProfile};
+
+    let spec = FeatureSet::HalfKaHmMerged
+        .spec()
+        .with_threat_profile(ThreatProfile::CrossSide);
+    let mut net = LayerStackWeights::zeroed(spec, 4, 4, 4, 2);
+    let threat_start = spec.base_ft_in() * 4;
+    net.ft_b.copy_from_slice(&[1.5, -1.5, 300.0, -300.0]);
+    net.ft_w[..4].copy_from_slice(&[1.5, -1.5, 300.0, -300.0]);
+    net.ft_w[threat_start..threat_start + 4].copy_from_slice(&[1.75, -1.75, 0.5, -0.5]);
+    round_ft_for_export(&mut net.ft_w, &mut net.ft_b, net.ft_qa);
+    let mut bytes = Vec::new();
+    net.save_quantised(&mut bytes, None)?;
+    let decoded = LayerStackWeights::load_quantised(&mut bytes.as_slice(), spec, 4, 4, 4, 2)?;
+    let dequant = |q: [i16; 4]| q.map(|v| f32::from(v) / 127.0);
+    assert_eq!(decoded.ft_b, dequant([190, -190, 32767, -32768]));
+    assert_eq!(decoded.ft_w[..4], dequant([190, -190, 32767, -32768]));
+    assert_eq!(
+        decoded.ft_w[threat_start..threat_start + 4],
+        dequant([127, -127, 64, -64])
+    );
+    Ok(())
+}
 
 pub(crate) trait SaveQuantisedExport {
     fn save_quantised_export<W: std::io::Write>(
@@ -58,6 +125,7 @@ pub(crate) struct PrecisionFlags {
     pub(crate) ft_fp16_out: bool,
     /// FT weight の optimizer moment を scale 付き FP16 で保持する。
     pub(crate) fp16_opt_state: bool,
+    pub(crate) ft_state_host: bool,
 }
 
 /// `ft_w` の optimizer moment (`m` / `v`) buffer。既定は `f32`、`--fp16-opt-state` で
@@ -80,6 +148,31 @@ impl MomentBuf {
             Ok(MomentBuf::F16(DeviceBuffer::<f16>::zeroed(stream, n)?))
         } else {
             Ok(MomentBuf::F32(DeviceBuffer::<f32>::zeroed(stream, n)?))
+        }
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn zeroed_mapped(
+        stream: &CudaStream,
+        n: usize,
+        fp16: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        if fp16 {
+            Ok(MomentBuf::F16(DeviceBuffer::<f16>::zeroed_mapped(
+                stream, n,
+            )?))
+        } else {
+            Ok(MomentBuf::F32(DeviceBuffer::<f32>::zeroed_mapped(
+                stream, n,
+            )?))
+        }
+    }
+
+    #[cfg(all(test, feature = "native"))]
+    pub(crate) fn is_mapped(&self) -> bool {
+        match self {
+            MomentBuf::F32(b) => b.is_mapped(),
+            MomentBuf::F16(b) => b.is_mapped(),
         }
     }
 
@@ -115,15 +208,60 @@ impl MomentBuf {
         scale: f32,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         if fp16 {
-            let h: Vec<f16> = data
-                .iter()
-                .map(|&x| (x * scale).clamp(-65504.0, 65504.0) as f16)
-                .collect();
-            Ok(MomentBuf::F16(DeviceBuffer::from_host(stream, &h)?))
+            Ok(MomentBuf::F16(DeviceBuffer::from_host(
+                stream,
+                &moment_to_f16(data, scale),
+            )?))
         } else {
             Ok(MomentBuf::F32(DeviceBuffer::from_host(stream, data)?))
         }
     }
+
+    pub(crate) fn copy_from_host_f32(
+        &mut self,
+        stream: &CudaStream,
+        data: &[f32],
+        fp16: bool,
+        scale: f32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        match self {
+            MomentBuf::F32(b) if !fp16 && b.len() == data.len() => {
+                b.copy_from_host(stream, data)?;
+            }
+            MomentBuf::F16(b) if fp16 && b.len() == data.len() => {
+                b.copy_from_host(stream, &moment_to_f16(data, scale))?;
+            }
+            _ => *self = Self::from_host_f32(stream, data, fp16, scale)?,
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cu_deviceptr(&self) -> u64 {
+        match self {
+            MomentBuf::F32(b) => b.cu_deviceptr(),
+            MomentBuf::F16(b) => b.cu_deviceptr(),
+        }
+    }
+}
+
+fn moment_to_f16(data: &[f32], scale: f32) -> Vec<f16> {
+    data.iter()
+        .map(|&x| (x * scale).clamp(-65504.0, 65504.0) as f16)
+        .collect()
+}
+
+pub(crate) fn upload_into(
+    stream: &CudaStream,
+    dst: &mut DeviceBuffer<f32>,
+    src: &[f32],
+) -> Result<(), Box<dyn std::error::Error>> {
+    if dst.len() == src.len() {
+        dst.copy_from_host(stream, src)?;
+    } else {
+        *dst = DeviceBuffer::from_host(stream, src)?;
+    }
+    Ok(())
 }
 
 /// [`GpuTrainer::step_impl`] の出力。
@@ -146,7 +284,7 @@ pub(crate) struct BatchData<'a> {
     pub(crate) nnz: &'a [i32], // (n_pos)、両 perspective 共通の実 active 数
     pub(crate) bucket_idx: &'a [i32], // (n_pos)、progress-kpabs が emit する 0..num_buckets-1
     pub(crate) score: &'a [f32], // (n_pos)、target eval cp の元
-    pub(crate) wdl: &'a [f32], // (n_pos)、0.0 (Loss) / 0.5 (Draw) / 1.0 (Win)
+    pub(crate) wdl: &'a [f32], // (n_pos)、0.0 (Loss) / 0.5 (Draw) / 1.0 (Win) / 負 (score のみ)
     pub(crate) per_pos_norm: f32, // 1/n_pos scalar (loss kernel が `norm[bi]` を本値の broadcast で読む)
 }
 
@@ -279,6 +417,10 @@ macro_rules! trainer_backend_impl {
         feature_set: $($feature_set:ident).+,
         batch: $batch_kind:ident,
         weights: $weights:ident,
+        $(prepare_pairs: $prepare_pairs:ident,)?
+        $(begin_superbatch: $begin_superbatch:ident,)?
+        $(finish_superbatch: $finish_superbatch:ident,)?
+        $(king_aux_metrics: $king_aux_metrics:ident,)?
         step_error: $step_error:literal,
         validate_error: $validate_error:literal,
         flush_error: $flush_error:literal,
@@ -286,12 +428,22 @@ macro_rules! trainer_backend_impl {
         resume_error: $resume_error:literal $(,)?
     ) => {
         impl nnue_train::trainer::TrainerBackend for $trainer {
+            fn completed_steps(&self) -> u64 {
+                self.step_count
+            }
+
+            $(
+                #[cfg(feature = "native")]
+                fn prepare_ft_pairs(&mut self, batch: &nnue_train::dataloader::Batch) -> std::io::Result<Option<usize>> {
+                    self.$prepare_pairs(batch).map(Some).map_err(|e| std::io::Error::other(e.to_string()))
+                }
+            )?
             fn train_step(
                 &mut self,
                 batch: &nnue_train::dataloader::Batch,
                 bucket_idx: &[i32],
                 lr: f32,
-                wdl_lambda: f32,
+                wdl_lambda: gpu_kernels::pointwise::wdl_jitter::WdlBlend,
                 loss: nnue_train::trainer::LossKind,
             ) -> std::io::Result<f64> {
                 // dataloader が出した batch の feature set が trainer 構築時に選んだ
@@ -340,8 +492,20 @@ macro_rules! trainer_backend_impl {
                 let out = self
                     .validate(&data, wdl_lambda, loss)
                     .map_err(|e| std::io::Error::other(format!($validate_error, e)))?;
+                let n = batch.n_positions as f64;
+                let (weighted_loss_sum, weight_sum) = if loss.wrm_extended() && n > 0.0 {
+                    let weight_sum = self
+                        .weight_sum_acc
+                        .to_host_vec(&self.stream)
+                        .map_err(|e| std::io::Error::other(format!($validate_error, e)))?[0];
+                    // The kernel scales the batch numerator by n / weight_sum for training.
+                    (out.loss * (weight_sum / n), weight_sum)
+                } else {
+                    (out.loss, n)
+                };
                 Ok(nnue_train::trainer::ValidationStepOutput {
-                    sum_sq_err: out.loss,
+                    weighted_loss_sum,
+                    weight_sum,
                     net_output: out.net_output,
                 })
             }
@@ -351,6 +515,24 @@ macro_rules! trainer_backend_impl {
                     .flush_pending_loss()
                     .map_err(|e| std::io::Error::other(format!($flush_error, e)))
             }
+
+            $(
+                fn begin_superbatch(&mut self, sb: usize) -> std::io::Result<()> {
+                    self.$begin_superbatch(sb)
+                }
+            )?
+
+            $(
+                fn finish_superbatch(&mut self) -> std::io::Result<()> {
+                    self.$finish_superbatch()
+                }
+            )?
+
+            $(
+                fn take_king_aux_metrics(&mut self) -> std::io::Result<Option<nnue_train::experiment::KingAuxMetrics>> {
+                    self.$king_aux_metrics().map_err(|err| std::io::Error::other(err.to_string()))
+                }
+            )?
 
             fn save_checkpoint(
                 &mut self,
@@ -363,6 +545,7 @@ macro_rules! trainer_backend_impl {
                     .map_err(|e| std::io::Error::other(format!($weights_error, e)))?;
                 nnue_train::artifact::write_atomic_keeping_read_only(path, |writer| {
                     weights.save_quantised_export(writer, fv_scale, output_format)
+                        .map_err(|error| nnue_train::artifact::path_error(path, error))
                 })
             }
 
@@ -490,11 +673,11 @@ pub(crate) fn cfg_dense_bias_grad(occ: DeviceOccupancy, batch: u32, out_dim: u32
 }
 
 /// `norm_loss_reduce` 用 2D launch。x = group (`BLOCK_DIM` 単位)、y = pos チャンク
-/// (`group_len` を ~1024 要素/thread 目安で最大 64 分割し atomic 部分和を並列化)。FT の
-/// ように group_len が巨大な層で occupancy を稼ぐのが狙いで、小さい group は y=1。
+/// (`group_len` を最大 64 分割し atomic 部分和を並列化)。1 thread は要素を 1 つずつ
+/// 待って読むので、所要時間は group の数でなく 1 thread が読む要素数で決まる。
 pub(crate) fn cfg_norm_loss_reduce(n_groups: usize, group_len: usize) -> LaunchConfig {
     let grid_x = (n_groups as u32).div_ceil(BLOCK_DIM);
-    let chunks = group_len.div_ceil(1024).clamp(1, 64) as u32;
+    let chunks = group_len.div_ceil(32).clamp(1, 64) as u32;
     LaunchConfig {
         grid_dim: (grid_x, chunks, 1),
         block_dim: (BLOCK_DIM, 1, 1),
@@ -721,7 +904,7 @@ impl CublasHandle {
     }
 
     /// row-major C[M, N] = A[M, K] @ B[K, N]、`alpha=1`, `beta=0` (overwrite)。
-    /// fwd_l1_shared 用: combined[B, ft_out] @ l1_shared_weight[ft_out, l1_out] → l1_shared_out[B, l1_out]。
+    /// fwd_l1_shared 用: combined_sorted[padded B, ft_out] @ l1_shared_weight[ft_out, l1_out] → l1_shared_out[padded B, l1_out]。
     ///
     /// col-major cuBLAS で row-major matmul を計算する転置 trick: 同 memory 表現
     /// を cublas は col-major と解釈するので、`A_rm[m, k]` は `A_cm[k, m]`、
@@ -1016,6 +1199,25 @@ impl Drop for AsyncLossRing {
     }
 }
 
+#[cfg(feature = "native")]
+fn pack_sparse_index_rows(
+    indices: &[i32],
+    nnz: &[i32],
+    stride: usize,
+    destination: &mut [std::mem::MaybeUninit<i32>],
+) -> usize {
+    assert_eq!(indices.len(), nnz.len() * stride);
+    let (offsets, values) = destination.split_at_mut(nnz.len());
+    let mut written = 0;
+    for ((row, &count), offset) in indices.chunks_exact(stride).zip(nnz).zip(offsets) {
+        let count = usize::try_from(count).expect("active index count must be nonnegative");
+        offset.write(u32::try_from(written).expect("compact index offset exceeds u32") as i32);
+        values[written..written + count].write_copy_of_slice(&row[..count]);
+        written += count;
+    }
+    nnz.len() + written
+}
+
 /// step 先頭の入力 H2D (`stm/nstm idx` + `bucket/score/wdl` の 5 buffer) を専用
 /// copy stream で発行し、直前 step の compute と overlap させる ring。
 ///
@@ -1035,6 +1237,7 @@ impl Drop for AsyncLossRing {
 pub(crate) struct InputUploadRing {
     pub(crate) copy_stream: std::sync::Arc<CudaStream>,
     // pinned host staging。stm/nstm は `batch * max_active`、nnz/bucket/score/wdl は `batch`。
+    // コンパクト入力の stm/nstm は各行の offset 用に 1 要素ずつ余分に確保する。
     // bucket は LayerStack のみ持ち、Simple アーキは bucket-less 入力なので `None`。
     pinned_stm: [*mut i32; 2],
     pinned_nstm: [*mut i32; 2],
@@ -1049,8 +1252,9 @@ pub(crate) struct InputUploadRing {
     /// step (= 2 step 後) の H2D 前に copy stream が待ち、in-flight な compute が
     /// 読んでいる buffer を H2D が上書きする race を防ぐ。
     step_done: [CudaEvent; 2],
-    /// stm/nstm pinned の要素容量 (`batch * max_active`)。
+    /// stm/nstm pinned の要素容量。
     cap_idx: usize,
+    compact_stride: Option<usize>,
     /// nnz/bucket/score/wdl pinned の要素容量 (`batch`)。
     cap_scalar: usize,
     step: usize,
@@ -1071,8 +1275,9 @@ impl InputUploadRing {
         ctx: &std::sync::Arc<CudaContext>,
         batch: usize,
         max_active: usize,
+        compact_indices: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::new_inner(ctx, batch, max_active, true)
+        Self::new_inner(ctx, batch, max_active, true, compact_indices)
     }
 
     /// Simple アーキ用: bucket buffer を確保しないバリアント。Simple は bucket-less 入力
@@ -1082,7 +1287,7 @@ impl InputUploadRing {
         batch: usize,
         max_active: usize,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::new_inner(ctx, batch, max_active, false)
+        Self::new_inner(ctx, batch, max_active, false, false)
     }
 
     pub(crate) fn new_inner(
@@ -1090,9 +1295,10 @@ impl InputUploadRing {
         batch: usize,
         max_active: usize,
         has_bucket: bool,
+        compact_indices: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let copy_stream = ctx.new_stream()?;
-        let cap_idx = batch.max(1) * max_active;
+        let cap_idx = batch.max(1) * (max_active + usize::from(compact_indices));
         let cap_scalar = batch.max(1);
         let pinned_bucket = if has_bucket {
             Some(alloc_pinned_host::<i32>(cap_scalar)?)
@@ -1110,6 +1316,7 @@ impl InputUploadRing {
             h2d_done: [ctx.new_event(None)?, ctx.new_event(None)?],
             step_done: [ctx.new_event(None)?, ctx.new_event(None)?],
             cap_idx,
+            compact_stride: compact_indices.then_some(max_active),
             cap_scalar,
             step: 0,
         })
@@ -1138,6 +1345,7 @@ impl InputUploadRing {
         h_score: &[f32],
         dev_wdl: &DeviceBuffer<f32>,
         h_wdl: &[f32],
+        overlap_index_staging: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         assert!(
             h_stm.len() <= self.cap_idx && h_nstm.len() <= self.cap_idx,
@@ -1169,33 +1377,48 @@ impl InputUploadRing {
             .pinned_bucket
             .as_ref()
             .expect("InputUploadRing::upload (LayerStack) requires bucket-enabled ring");
-        // host: Vec → pinned[slot]。
-        // SAFETY: pinned[slot] は cuMemHostAlloc で cap 要素確保した有効 host memory、
-        // 上の assert で `src.len() <= cap` を保証。src (Vec) / dst (pinned) は別領域。
-        // step >= 2 の slot は直上の h2d_done sync で前回 H2D 完了済 (in-flight でない)。
+        let cs: &CudaStream = &self.copy_stream;
+        let stage = |source: &[i32], pinned: *mut i32| {
+            #[cfg(feature = "native")]
+            if let Some(stride) = self.compact_stride {
+                // SAFETY: this slot's DMA has finished. Only the packed prefix is initialized.
+                let dest = unsafe { std::slice::from_raw_parts_mut(pinned.cast(), self.cap_idx) };
+                return pack_sparse_index_rows(source, h_nnz, stride, dest);
+            }
+            // SAFETY: the slot's DMA has finished, and source fits in the pinned allocation.
+            unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), pinned, source.len()) };
+            source.len()
+        };
+        let stm = self.pinned_stm[slot];
+        let nstm = self.pinned_nstm[slot];
+        let stm_len = stage(h_stm, stm);
+        let upload_stm = || {
+            // SAFETY: this prefix was initialized above and stays pinned until h2d_done.
+            copy_host_to_device_async_i32(cs, dev_stm, unsafe {
+                std::slice::from_raw_parts(stm, stm_len)
+            })
+        };
+        let overlap = overlap_index_staging || self.compact_stride.is_some();
+        if overlap {
+            upload_stm()?;
+        }
+        let nstm_len = stage(h_nstm, nstm);
+        // SAFETY: each source fits and the scalar allocations are disjoint from the index DMA.
         unsafe {
-            std::ptr::copy_nonoverlapping(h_stm.as_ptr(), self.pinned_stm[slot], h_stm.len());
-            std::ptr::copy_nonoverlapping(h_nstm.as_ptr(), self.pinned_nstm[slot], h_nstm.len());
             std::ptr::copy_nonoverlapping(h_nnz.as_ptr(), self.pinned_nnz[slot], h_nnz.len());
             std::ptr::copy_nonoverlapping(h_bucket.as_ptr(), pinned_bucket[slot], h_bucket.len());
             std::ptr::copy_nonoverlapping(h_score.as_ptr(), self.pinned_score[slot], h_score.len());
             std::ptr::copy_nonoverlapping(h_wdl.as_ptr(), self.pinned_wdl[slot], h_wdl.len());
         }
-        // device: pinned[slot] → dev_* (copy stream で async H2D)。
-        // SAFETY: 各 pinned[slot] は直上の copy_nonoverlapping で先頭 `h_*.len()` 要素を
-        // 初期化済の page-locked host memory。`from_raw_parts` で同じ `h_*.len()` 長の
-        // slice 化して既存 H2D helper に渡す (helper が `src.len() <= dev.len()` を assert)。
-        let cs: &CudaStream = &self.copy_stream;
+        if !overlap {
+            upload_stm()?;
+        }
+        // SAFETY: the initialized source ranges stay pinned until h2d_done.
         unsafe {
             copy_host_to_device_async_i32(
                 cs,
-                dev_stm,
-                std::slice::from_raw_parts(self.pinned_stm[slot], h_stm.len()),
-            )?;
-            copy_host_to_device_async_i32(
-                cs,
                 dev_nstm,
-                std::slice::from_raw_parts(self.pinned_nstm[slot], h_nstm.len()),
+                std::slice::from_raw_parts(nstm, nstm_len),
             )?;
             copy_host_to_device_async_i32(
                 cs,
@@ -1370,4 +1593,20 @@ pub(crate) fn alloc_pinned_host<T>(n: usize) -> Result<[*mut T; 2], Box<dyn std:
         *slot = p as *mut T;
     }
     Ok(out)
+}
+
+#[cfg(all(test, feature = "native"))]
+#[test]
+fn partial_threat_compact_indices_preserve_active_rows() {
+    let indices = [7, 7, -1, 99, 8, 9, 10, 11, -1, 5, 6, 12];
+    let nnz = [2, 0, 4];
+    let mut packed = [std::mem::MaybeUninit::new(i32::MIN); 15];
+    let written = pack_sparse_index_rows(&indices, &nnz, 4, &mut packed);
+    let packed = packed.map(|value| {
+        // SAFETY: all elements were initialized before packing.
+        unsafe { value.assume_init() }
+    });
+    assert_eq!(written, 9);
+    assert_eq!(&packed[..written], &[0, 2, 2, 7, 7, -1, 5, 6, 12]);
+    assert_eq!(&packed[written..], &[i32::MIN; 6]);
 }

@@ -20,7 +20,8 @@
 //! 1. header: `NNUE_VERSION` (u32) + `network_hash` (u32) + `arch_len` (u32) + `arch_str`
 //! 2. `ft_hash` (u32)
 //! 3. FT biases: `i16` × `ft_out` (raw、scale = QA)
-//! 4. FT weights: `i16` × `ft_in * ft_out` (raw、scale = QA)
+//! 4. FT weights: `i16` × `ft_in * ft_out` (raw、scale = QA)。行の順は
+//!    [`FeatureSetSpec::ft_file_rows`]
 //! 5. `fc_hash` (u32) — dense 層群の topology hash
 //! 6. L1: bias `i32` × `l1_out` (scale = `127*QB`)、weight `i8` × `l1_out * pad32(l1_in)` (scale = QB)
 //! 7. L2: bias `i32` × `l2_out`、weight `i8` × `l2_out * pad32(l1_out)`
@@ -393,7 +394,10 @@ impl SimpleWeights {
         warn_if_i16_saturates("ft_b", &self.ft_b, qa);
         warn_if_i16_saturates("ft_w", &self.ft_w, qa);
         write_i16_quantised(writer, &self.ft_b, qa)?;
-        write_i16_quantised(writer, &self.ft_w, qa)?;
+        for rows in id.feature_set.ft_file_rows() {
+            let weights = rows.start * id.ft_out..rows.end * id.ft_out;
+            write_i16_quantised(writer, &self.ft_w[weights], qa)?;
+        }
 
         // ---- dense topology hash ----
         writer
@@ -494,8 +498,13 @@ impl SimpleWeights {
 
         // FT biases / weights (i16, scale = QA)
         let qa = expected.activation.qa() as f32;
-        let ft_b = read_i16_quantised(reader, expected.ft_out, qa)?;
-        let ft_w = read_i16_quantised(reader, expected.ft_in() * expected.ft_out, qa)?;
+        let mut ft_b = vec![0.0; expected.ft_out];
+        read_i16_quantised(reader, &mut ft_b, qa)?;
+        let mut ft_w = vec![0.0; expected.ft_in() * expected.ft_out];
+        for rows in expected.feature_set.ft_file_rows() {
+            let weights = rows.start * expected.ft_out..rows.end * expected.ft_out;
+            read_i16_quantised(reader, &mut ft_w[weights], qa)?;
+        }
 
         // dense topology hash
         reader.read_exact(&mut buf4)?;
@@ -628,15 +637,14 @@ fn warn_if_i8_saturates(name: &str, values: &[f32], scale: f64) {
     }
 }
 
-/// `n` 個の i16 (raw LE) を読み、`scale` で割って f32 列に戻す。
-fn read_i16_quantised<R: Read>(reader: &mut R, n: usize, scale: f32) -> io::Result<Vec<f32>> {
-    let mut out = Vec::with_capacity(n);
+/// `out.len()` 個の i16 (raw LE) を読み、`scale` で割った値で `out` を埋める。
+fn read_i16_quantised<R: Read>(reader: &mut R, out: &mut [f32], scale: f32) -> io::Result<()> {
     let mut buf = [0u8; 2];
-    for _ in 0..n {
+    for v in out {
         reader.read_exact(&mut buf)?;
-        out.push(i16::from_le_bytes(buf) as f32 / scale);
+        *v = i16::from_le_bytes(buf) as f32 / scale;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// bias 列を `scale` 倍して i32 量子化し書く。
@@ -895,6 +903,60 @@ mod tests {
         assert_eq!(loaded.l2_b, w.l2_b);
         assert_eq!(loaded.l3_w, w.l3_w);
         assert_eq!(loaded.l3_b, w.l3_b);
+    }
+
+    #[test]
+    fn king_safety_net_matches_the_engine_header_and_row_order() {
+        let ft_out = 4;
+        let id = SimpleId {
+            feature_set: FeatureSet::HalfKpKingSafetyDistinguishGolds.spec(),
+            activation: SimpleActivation::CReLU,
+            ft_out,
+            l1_out: 32,
+            l2_out: 32,
+        };
+        // 行 r の重みを r % 1000 (量子化後) にして、ファイル中の位置から元の行を見分ける。
+        let level = |row: usize| (row % 1000) as i16;
+        let mut w = SimpleWeights::zeroed(id, 16);
+        for (i, v) in w.ft_w.iter_mut().enumerate() {
+            *v = f32::from(level(i / ft_out)) / 127.0;
+        }
+        let mut buf = Vec::new();
+        w.save_quantised(&mut buf).unwrap();
+
+        let u32_at = |at: usize| u32::from_le_bytes(buf[at..at + 4].try_into().unwrap());
+        // YaneuraOu が header と FT の先頭で照合する値。FT hash は
+        // `FeatureSet<HalfKP, KingSafety_DistinguishGolds>` の hash と `ft_out * 2` の XOR。
+        let expected_ft_hash = 0xEFBF_9350 ^ 8;
+        assert_eq!(u32_at(4), compute_fc_hash(8, 32, 32) ^ expected_ft_hash);
+        let arch_len = u32_at(8) as usize;
+        let arch = std::str::from_utf8(&buf[12..12 + arch_len]).unwrap();
+        assert!(
+            arch.starts_with(
+                "Features=HalfKP(Friend)+KingSafety_DistinguishGolds(Friend)[190548->4x2],\
+                 Network=AffineTransform[1<-32]("
+            ),
+            "{arch}"
+        );
+        assert_eq!(u32_at(12 + arch_len), expected_ft_hash);
+
+        // ファイルでは玉の周囲の 12_672 行が HalfKP の 177_876 行より前に並ぶ。
+        let ft_w_at = 12 + arch_len + 4 + ft_out * 2;
+        let file_row = |row: usize| {
+            let at = ft_w_at + row * ft_out * 2;
+            i16::from_le_bytes([buf[at], buf[at + 1]])
+        };
+        for (file, row) in [
+            (0, 177_876),
+            (12_671, 190_547),
+            (12_672, 0),
+            (190_547, 177_875),
+        ] {
+            assert_eq!(file_row(file), level(row), "file row {file}");
+        }
+
+        let loaded = SimpleWeights::load(&mut std::io::Cursor::new(&buf), id).unwrap();
+        assert_eq!(loaded.ft_w, w.ft_w);
     }
 
     #[test]

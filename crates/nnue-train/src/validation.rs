@@ -6,8 +6,9 @@
 //!
 //! ## 構成
 //!
-//! - [`HeldoutSet`] は test data の先頭から固定の検証 batch 集合を作る
+//! - [`HeldoutSet`] は test data の先頭から固定の検証集合を作る
 //!   (毎 superbatch 同じ集合で測ることで loss/accuracy の軌跡が低分散になる)。
+//!   教師 record のまま持ち、特徴への展開は評価のたびに batch ごとに行う。
 //! - 各 superbatch 末に [`HeldoutSet::evaluate`] が backend の
 //!   [`TrainerBackend::validate_step`] (forward + loss のみ) を全 batch に回し、
 //!   [`ValidationReport`] (平均 loss と sign-agreement accuracy) を返す。
@@ -21,6 +22,7 @@
 
 use std::io;
 use std::path::Path;
+use std::sync::mpsc;
 
 #[cfg(test)]
 use crate::dataloader::DualLabelMode;
@@ -29,16 +31,15 @@ use shogi_features::FeatureSetSpec;
 use shogi_features::progress_kpabs::ShogiProgressKPAbs;
 
 use crate::dataloader::{
-    Batch, BucketMode, ScoreOverrideReader, ScoreSource, TeacherFileLoader, TeacherFormat,
-    TeacherRecord, dual_label_requires_psv,
+    Batch, BucketMode, LabelOptions, ScoreOverrideReader, ScoreSource, TeacherFileLoader,
+    TeacherFormat, TeacherRecord, teacher_data_label, teacher_format,
 };
-use crate::trainer::{LossKind, TrainerBackend};
+use crate::trainer::{LossKind, TILED_BATCH_ALIGNMENT, TrainerBackend};
 
 /// held-out validation 1 回分の集計結果。
 #[derive(Debug, Clone, Copy)]
 pub struct ValidationReport {
-    /// held-out 全 position の平均 loss (`Σ err² / n_positions`)。training loss と
-    /// 同じ式・同じ単位なので同 superbatch の training loss と直接比べられる。
+    /// held-out 全 position の平均 loss (重み付き誤差の総和 / 重みの総和)。
     pub mean_loss: f64,
     /// sign-agreement accuracy (`[0, 1]`)。引き分けは分母から除外。分母が 0
     /// (全て引き分け) なら `NaN`。
@@ -50,43 +51,52 @@ pub struct ValidationReport {
 }
 
 /// 起動時に固定した held-out 検証集合。各 superbatch 末に同じ集合で評価する。
-///
-/// 検証 batch はすべて `batch_size` ちょうどの満タン batch。末尾の partial batch は
-/// GPU の tiled kernel が `b % 16 == 0` を要求するため捨てる。
-#[derive(Debug)]
 pub struct HeldoutSet {
-    /// `(Batch, per-position bucket)`。`bucket` は学習側 dataloader と同じく
-    /// 学習側 dataloader と同じ [`BucketMode`] で計算する。
-    batches: Vec<(Batch, Vec<i32>)>,
-    /// 検証 position 総数 (`batches.len() * batch_size`)。
-    n_positions: u64,
+    /// 絞り込みと score の差し替えを済ませた record。件数は [`TILED_BATCH_ALIGNMENT`] の倍数。
+    records: Vec<TeacherRecord>,
+    /// `records` と同じ並びの bucket。学習側と同じ [`BucketMode`] で決める。
+    buckets: Vec<u8>,
+    batch_size: usize,
+    score_clamp_abs: Option<i16>,
+    feature_set: FeatureSetSpec,
+    decode_threads: usize,
+}
+
+impl std::fmt::Debug for HeldoutSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldoutSet")
+            .field("n_positions", &self.n_positions())
+            .field("n_batches", &self.n_batches())
+            .finish_non_exhaustive()
+    }
 }
 
 impl HeldoutSet {
     /// test PSV / HCPE file の **先頭から** 固定の検証集合を読み込む
     /// ([`HeldoutSet::load_from_range`] の `[0, file_size)` 特化)。
     ///
-    /// `test_positions` を `batch_size` 単位に切り上げた数の満タン batch を作る。
+    /// `test_positions` と使用可能な局面数の少ない方 (`None` なら使用可能な局面数) を
+    /// [`TILED_BATCH_ALIGNMENT`] の倍数に切り下げる。末尾の batch は `batch_size` 未満でもよい。
     /// PSV を逐次読みし EOF で打ち切る (学習 loader のような epoch wrap はしない —
     /// 検証集合に同一局面が重複しないため)。`score_drop_abs` 指定時は学習と同じく
     /// `|score| >= t` の局面を除外し、`score_clamp_abs` 指定時は生き残った局面の
     /// score を `[-c, c]` に飽和させる。
     ///
-    /// test file が満タン batch 1 個分にも満たない場合は error を返す。
+    /// 切り下げ後の局面数が 0 の場合は error を返す。
     #[allow(clippy::too_many_arguments)]
     pub fn load(
         path: &Path,
         batch_size: usize,
         score_drop_abs: Option<i32>,
         score_clamp_abs: Option<i16>,
-        test_positions: usize,
+        test_positions: Option<usize>,
         bucket_mode: &(impl Copy + Into<BucketMode>),
         feature_set: FeatureSetSpec,
         num_buckets: usize,
     ) -> io::Result<Self> {
-        let file_size = std::fs::metadata(path)?.len();
+        let file_size = crate::dataloader::teacher_file_bytes(path)?;
         Self::load_from_range_with_score_sources(
-            path,
+            &[path],
             0,
             file_size,
             batch_size,
@@ -113,13 +123,13 @@ impl HeldoutSet {
         batch_size: usize,
         score_drop_abs: Option<i32>,
         score_clamp_abs: Option<i16>,
-        test_positions: usize,
+        test_positions: Option<usize>,
         bucket_mode: &(impl Copy + Into<BucketMode>),
         feature_set: FeatureSetSpec,
         num_buckets: usize,
     ) -> io::Result<Self> {
         Self::load_from_range_with_score_sources(
-            path,
+            &[path],
             start_offset,
             end_offset,
             batch_size,
@@ -136,40 +146,47 @@ impl HeldoutSet {
     /// PSV / HCPE range を sidecar または dual-label の明示的な score source で読む。
     /// dual-label は PSV だけが持つ field を使うため HCPE では error。
     #[allow(clippy::too_many_arguments)]
-    pub fn load_from_range_with_score_sources(
-        path: &Path,
+    pub fn load_from_range_with_score_sources<'a>(
+        paths: &[impl AsRef<Path>],
         start_offset: u64,
         end_offset: u64,
         batch_size: usize,
         score_drop_abs: Option<i32>,
         score_clamp_abs: Option<i16>,
-        test_positions: usize,
+        test_positions: Option<usize>,
         bucket_mode: &(impl Copy + Into<BucketMode>),
         feature_set: FeatureSetSpec,
         num_buckets: usize,
-        score_source: Option<ScoreSource<&Path>>,
+        options: impl Into<LabelOptions<'a>>,
     ) -> io::Result<Self> {
-        let format = TeacherFormat::for_path(path)?;
-        if format == TeacherFormat::Hcpe && matches!(score_source, Some(ScoreSource::DualLabel(_)))
-        {
-            return Err(dual_label_requires_psv(path));
+        let path = &teacher_data_label(paths);
+        let format = teacher_format(paths)?;
+        let mut options = options.into();
+        // HCPE には padding の印が無いので、印の付いた held-out は起こり得ない。
+        if format == TeacherFormat::Hcpe {
+            options.tree_sample_eval_only = false;
         }
-        let loader = TeacherFileLoader::new_range(path, start_offset, end_offset)?;
+        options.validate_format(format, path)?;
+        let score_source = options.score_source;
+        let mut loader = TeacherFileLoader::new_range(paths, start_offset, end_offset)?;
         let (mut score_override, dual_label_psv) = match score_source {
             Some(ScoreSource::Sidecar { scores, mask }) => (
-                Some(ScoreOverrideReader::new(path, scores, mask, start_offset)?),
+                Some(ScoreOverrideReader::new(paths, scores, mask, start_offset)?),
                 None,
             ),
             Some(ScoreSource::DualLabel(mode)) => (None, Some(mode)),
             None => (None, None),
         };
         let mut record_index = start_offset / format.record_bytes();
-        Self::load_boards(
-            loader,
-            |loader| {
+        let available = (end_offset - start_offset) / format.record_bytes();
+        Self::load_records(
+            || {
                 let Some(mut record) = loader.next_record()? else {
                     return Ok(None);
                 };
+                if let TeacherRecord::Psv(psv) = &mut record {
+                    options.apply_tree_sample(psv, record_index, path, true)?;
+                }
                 if let Some(score_override) = &mut score_override {
                     score_override.apply(&mut record)?;
                 }
@@ -177,8 +194,9 @@ impl HeldoutSet {
                     mode.apply(psv, record_index, path)?;
                 }
                 record_index += 1;
-                record.decode().map(Some)
+                Ok(Some(record))
             },
+            usize::try_from(available).unwrap_or(usize::MAX),
             path,
             batch_size,
             score_drop_abs,
@@ -191,75 +209,156 @@ impl HeldoutSet {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn load_boards<L>(
-        mut loader: L,
-        mut next_board: impl FnMut(&mut L) -> io::Result<Option<shogi_format::ShogiBoard>>,
+    fn load_records(
+        mut next_record: impl FnMut() -> io::Result<Option<TeacherRecord>>,
+        available: usize,
         path: &Path,
         batch_size: usize,
         score_drop_abs: Option<i32>,
         score_clamp_abs: Option<i16>,
-        test_positions: usize,
+        test_positions: Option<usize>,
         bucket_mode: &(impl Copy + Into<BucketMode>),
         feature_set: FeatureSetSpec,
         num_buckets: usize,
     ) -> io::Result<Self> {
-        assert!(batch_size >= 1, "batch_size must be >= 1");
+        if batch_size == 0 || !batch_size.is_multiple_of(TILED_BATCH_ALIGNMENT) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "held-out batch size must be a positive multiple of {TILED_BATCH_ALIGNMENT}"
+                ),
+            ));
+        }
         assert!(num_buckets >= 1, "num_buckets must be >= 1");
+        let limit = test_positions.map_or(usize::MAX, |t| t - t % TILED_BATCH_ALIGNMENT);
+        let expected = available.min(limit);
         let bucket_mode = (*bucket_mode).into();
-        let n_batches = test_positions.div_ceil(batch_size).max(1);
-        let mut batches: Vec<(Batch, Vec<i32>)> = Vec::with_capacity(n_batches);
-        let mut cur = Batch::with_capacity(batch_size, feature_set);
-        let mut cur_buckets: Vec<i32> = Vec::with_capacity(batch_size);
-
-        while batches.len() < n_batches {
-            let Some(mut board) = next_board(&mut loader)? else {
-                break; // EOF — epoch wrap しない
+        let mut records = Vec::new();
+        let mut buckets = Vec::new();
+        records
+            .try_reserve_exact(expected)
+            .and_then(|()| buckets.try_reserve_exact(expected))
+            .map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    format!(
+                        "cannot allocate memory for {expected} held-out positions of {}; \
+                     set a smaller --test-positions: {err}",
+                        path.display()
+                    ),
+                )
+            })?;
+        // 展開できない record を最初の評価まで持ち越さず、起動時にエラーにする。
+        let mut probe = Batch::with_capacity(1, feature_set);
+        while records.len() < limit {
+            let Some(record) = next_record()? else {
+                break;
             };
-            // 学習側 `PsvEpochReader` と同じ score-drop 近似 (i64 cast で
-            // `i16::MIN` の abs overflow を避ける)。
+            let board = record.decode()?;
             if let Some(t) = score_drop_abs
                 && i64::from(board.score).abs() >= i64::from(t)
             {
                 continue;
             }
-            // 学習側 `PsvEpochReader` と同じく drop 判定の後に score を飽和させる
-            // (詰み stamp が clamp されて drop をすり抜けるのを防ぐ順序)。
-            if let Some(c) = score_clamp_abs {
-                board.score = board.score.clamp(-c, c);
-            }
-            let pushed = cur.push_decoded(&board)?;
-            debug_assert!(pushed, "Batch::push_decoded refused below batch_size");
-            cur_buckets.push(i32::from(bucket_mode.bucket_board(&board, num_buckets)));
-            if cur.n_positions == batch_size {
-                let full =
-                    std::mem::replace(&mut cur, Batch::with_capacity(batch_size, feature_set));
-                let full_buckets = std::mem::take(&mut cur_buckets);
-                batches.push((full, full_buckets));
-            }
+            probe.reset();
+            probe.push_decoded(&board)?;
+            records.push(record);
+            buckets.push(bucket_mode.bucket_board(&board, num_buckets));
         }
+        records.truncate(records.len() - records.len() % TILED_BATCH_ALIGNMENT);
+        records.shrink_to_fit();
+        buckets.truncate(records.len());
+        buckets.shrink_to_fit();
 
-        if batches.is_empty() {
+        if records.is_empty() {
+            let within = test_positions
+                .map(|t| format!(" within the requested limit of {t}"))
+                .unwrap_or_default();
             return Err(io::Error::other(format!(
-                "test data file {} has fewer than batch_size ({batch_size}) usable positions; \
-                 held-out validation needs at least one full batch",
+                "held-out validation needs at least {TILED_BATCH_ALIGNMENT} usable positions in {}{within}",
                 path.display()
             )));
         }
-        let n_positions = (batches.len() as u64) * (batch_size as u64);
         Ok(Self {
-            batches,
-            n_positions,
+            records,
+            buckets,
+            batch_size,
+            score_clamp_abs,
+            feature_set,
+            decode_threads: 1,
         })
+    }
+
+    /// 評価のときに局面を展開する thread 数 (`0` は `1` 扱い)。結果は変わらない。
+    pub fn with_decode_threads(mut self, threads: usize) -> Self {
+        self.decode_threads = threads.max(1);
+        self
     }
 
     /// 検証集合の position 総数。
     pub fn n_positions(&self) -> u64 {
-        self.n_positions
+        self.records.len() as u64
     }
 
-    /// 満タン検証 batch 数。
+    /// 検証 batch 数。
     pub fn n_batches(&self) -> usize {
-        self.batches.len()
+        self.records.len().div_ceil(self.batch_size)
+    }
+
+    fn fill_batch(&self, records: &[TeacherRecord], batch: &mut Batch) -> io::Result<()> {
+        batch.fill_parallel(records.len(), self.decode_threads, |i, row| {
+            let mut board = records[i].decode()?;
+            // Clamp after filtering so mate scores cannot bypass score-drop.
+            if let Some(c) = self.score_clamp_abs {
+                board.score = board.score.clamp(-c, c);
+            }
+            row.write(self.feature_set, &board).map(drop)
+        })
+    }
+
+    /// 検証 batch を先頭から順に `visit` へ渡す。`visit` の間に次の batch を展開しておくので、
+    /// 同時に持つ展開済みの batch は 2 つまで。
+    fn for_each_batch(
+        &self,
+        mut visit: impl FnMut(&Batch, &[i32]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let capacity = self.batch_size.min(self.records.len());
+        let (empty_tx, empty_rx) = mpsc::channel();
+        let (filled_tx, filled_rx) = mpsc::channel();
+        for _ in 0..self.n_batches().min(2) {
+            empty_tx
+                .send(Batch::with_capacity(capacity, self.feature_set))
+                .expect("receiver is alive");
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                for records in self.records.chunks(self.batch_size) {
+                    // 受け手が途中で抜けたら channel が閉じるので、残りは展開しない。
+                    let Ok(mut batch) = empty_rx.recv() else {
+                        return;
+                    };
+                    let filled = self.fill_batch(records, &mut batch).map(|()| batch);
+                    if filled_tx.send(filled).is_err() {
+                        return;
+                    }
+                }
+            });
+            // この closure を抜けるときに channel を閉じ、展開側を待たせたままにしない。
+            let (empty_tx, filled_rx) = (empty_tx, filled_rx);
+            let mut batch_buckets = Vec::with_capacity(capacity);
+            for (filled, buckets) in filled_rx
+                .into_iter()
+                .zip(self.buckets.chunks(self.batch_size))
+            {
+                let batch = filled?;
+                batch_buckets.clear();
+                batch_buckets.extend(buckets.iter().copied().map(i32::from));
+                visit(&batch, &batch_buckets)?;
+                // 最後の batch のあとは展開側が終わっていて、受け取り手がいない。
+                let _ = empty_tx.send(batch);
+            }
+            Ok(())
+        })
     }
 
     /// backend の forward + loss のみを全検証 batch に回し、平均 loss と
@@ -272,18 +371,20 @@ impl HeldoutSet {
         wdl_lambda: f32,
         loss: LossKind,
     ) -> io::Result<ValidationReport> {
-        let mut sum_sq_err = 0.0_f64;
+        let mut weighted_loss_sum = 0.0_f64;
+        let mut weight_sum = 0.0_f64;
         let mut n_correct = 0_u64;
         let mut n_counted = 0_u64;
-        for (batch, buckets) in &self.batches {
+        self.for_each_batch(|batch, buckets| {
             let out = backend.validate_step(batch, buckets, wdl_lambda, loss)?;
-            sum_sq_err += out.sum_sq_err;
+            weighted_loss_sum += out.weighted_loss_sum;
+            weight_sum += out.weight_sum;
             let (correct, counted) = sign_agreement(&out.net_output, batch);
             n_correct += correct;
             n_counted += counted;
-        }
-        // `HeldoutSet::load` が空集合を error にするため `n_positions >= batch_size > 0`。
-        let mean_loss = sum_sq_err / self.n_positions as f64;
+            Ok(())
+        })?;
+        let mean_loss = weighted_loss_sum / weight_sum;
         let accuracy = if n_counted == 0 {
             f64::NAN
         } else {
@@ -292,7 +393,7 @@ impl HeldoutSet {
         Ok(ValidationReport {
             mean_loss,
             accuracy,
-            n_positions: self.n_positions,
+            n_positions: self.n_positions(),
             n_counted,
         })
     }
@@ -305,7 +406,7 @@ impl HeldoutSet {
 ///
 /// - `net_output[i] > 0` を「手番側が有利と予測」、`batch.wdl[i] > 0.5` を「実際に
 ///   手番側が勝った」と解釈し、両者の bool が一致したら correct。
-/// - 引き分け (`wdl == 0.5`) は符号が無いので分母 (`n_counted`) からも除外する。
+/// - 引き分け (`wdl == 0.5`) と score-only (`wdl < 0`) は分母から除外する。
 ///
 /// `net_output` は `batch` の position 順に並ぶ per-position scalar。長さが
 /// `batch.n_positions` 未満なら短い方までを見る (防御的)。
@@ -314,7 +415,7 @@ pub fn sign_agreement(net_output: &[f32], batch: &Batch) -> (u64, u64) {
     let mut n_correct = 0_u64;
     let mut n_counted = 0_u64;
     for (&out, &wdl) in net_output[..n].iter().zip(&batch.wdl[..n]) {
-        if wdl == 0.5 {
+        if wdl == 0.5 || wdl < 0.0 {
             continue; // 引き分けは符号が定義できないため除外
         }
         let predicted_win = out > 0.0;
@@ -331,8 +432,19 @@ pub fn sign_agreement(net_output: &[f32], batch: &Batch) -> (u64, u64) {
 mod tests {
     use super::*;
     use crate::dataloader::{PSV_RECORD_BYTES, PsvFileLoader};
+    use crate::trainer::tests::MockBackend;
     use shogi_features::FeatureSet;
     use std::path::PathBuf;
+
+    fn decoded_batches(set: &HeldoutSet) -> Vec<(Batch, Vec<i32>)> {
+        let mut batches = Vec::new();
+        set.for_each_batch(|batch, buckets| {
+            batches.push((batch.clone(), buckets.to_vec()));
+            Ok(())
+        })
+        .expect("decode held-out batches");
+        batches
+    }
 
     fn test_spec() -> FeatureSetSpec {
         FeatureSet::HalfKaHmMerged.spec()
@@ -378,7 +490,7 @@ mod tests {
             16,
             None,
             None,
-            128,
+            Some(128),
             &BucketMode::KingRank9,
             test_spec(),
             9,
@@ -415,10 +527,10 @@ mod tests {
         let path = sample_psv_path();
         let set = HeldoutSet::load(
             &path,
-            8,
+            16,
             None,
             None,
-            8,
+            Some(16),
             &BucketMode::KingRank9,
             test_spec(),
             9,
@@ -427,7 +539,7 @@ mod tests {
 
         let mut reader = PsvFileLoader::new(&path).expect("open sample PSV");
         let mut expected = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..16 {
             let board = reader
                 .next_psv()
                 .expect("read sample PSV")
@@ -435,7 +547,7 @@ mod tests {
                 .decode();
             expected.push(i32::from(shogi_features::kingrank9_bucket_board(&board)));
         }
-        assert_eq!(set.batches[0].1, expected);
+        assert_eq!(decoded_batches(&set)[0].1, expected);
     }
 
     #[test]
@@ -455,43 +567,285 @@ mod tests {
     }
 
     #[test]
-    fn heldout_set_loads_full_batches_without_wrap() {
-        // sample.psv は 100 records。batch_size 16 / test_positions 40 →
-        // 切り上げ 3 batch (48 pos) を要求するが、100 records あるので wrap せず 3 batch。
-        let progress = ShogiProgressKPAbs;
+    fn heldout_set_rounds_limit_down_and_keeps_partial_batch() {
+        let set = HeldoutSet::load(
+            &sample_psv_path(),
+            32,
+            None,
+            None,
+            Some(55),
+            &ShogiProgressKPAbs,
+            test_spec(),
+            9,
+        )
+        .expect("load held-out set");
+        assert_eq!(set.n_batches(), 2);
+        assert_eq!(set.n_positions(), 48);
+        let batches = decoded_batches(&set);
+        assert_eq!(batches[0].0.n_positions, 32);
+        assert_eq!(batches[1].0.n_positions, 16);
+        assert_eq!(batches[1].1.len(), 16);
+    }
+
+    #[test]
+    fn heldout_set_is_independent_of_batch_size() {
+        let load = |batch_size| {
+            HeldoutSet::load(
+                &sample_psv_path(),
+                batch_size,
+                None,
+                None,
+                Some(55),
+                &BucketMode::KingRank9,
+                test_spec(),
+                9,
+            )
+            .expect("load held-out set")
+        };
+        let split = load(32);
+        let whole = load(64);
+        let whole_batches = decoded_batches(&whole);
+        let (reference, reference_buckets) = &whole_batches[0];
+        let mut start = 0;
+        for (batch, buckets) in &decoded_batches(&split) {
+            let end = start + batch.n_positions;
+            let indices = start * batch.max_active..end * batch.max_active;
+            let len = batch.n_positions * batch.max_active;
+            assert_eq!(
+                batch.stm_indices[..len],
+                reference.stm_indices[indices.clone()]
+            );
+            assert_eq!(batch.nstm_indices[..len], reference.nstm_indices[indices]);
+            assert_eq!(
+                batch.score[..batch.n_positions],
+                reference.score[start..end]
+            );
+            assert_eq!(batch.wdl[..batch.n_positions], reference.wdl[start..end]);
+            assert_eq!(batch.nnz[..batch.n_positions], reference.nnz[start..end]);
+            assert_eq!(buckets, &reference_buckets[start..end]);
+            start = end;
+        }
+        assert_eq!(start, reference.n_positions);
+        let expected_loss = reference.score[..start]
+            .iter()
+            .map(|&score| f64::from(score).powi(2))
+            .sum::<f64>()
+            / start as f64;
+
+        let evaluate = |set: &HeldoutSet| {
+            set.evaluate(
+                &mut MockBackend::new(),
+                0.5,
+                LossKind::Sigmoid { scale: 1.0 },
+            )
+            .expect("evaluate on CPU test backend")
+        };
+        let split = evaluate(&split);
+        let whole = evaluate(&whole);
+        assert_eq!(split.n_positions, 48);
+        assert_eq!(split.n_positions, whole.n_positions);
+        assert!(split.n_counted > 0);
+        assert_eq!(split.n_counted, whole.n_counted);
+        assert_eq!(split.accuracy, whole.accuracy);
+        assert_eq!(split.mean_loss, whole.mean_loss);
+        assert_eq!(split.mean_loss, expected_loss);
+    }
+
+    #[test]
+    fn heldout_batches_match_sequential_decode_for_any_thread_count() {
+        // 満杯の batch 2 つを使い回すよう、96 局面を 16 局面ずつに分ける。score drop で
+        // record の並びと batch の行をずらす。
+        let path = sample_psv_variant("sequential", 100, |index, record| {
+            let score = if index == 5 { 2000 } else { index as i16 * 12 };
+            record[32..34].copy_from_slice(&score.to_le_bytes());
+        });
+        let loss = LossKind::Sigmoid { scale: 1.0 };
+        for spec in [
+            test_spec(),
+            test_spec().with_threat_profile(shogi_features::ThreatProfile::Full),
+        ] {
+            let mut boards = Vec::new();
+            let mut reader = PsvFileLoader::new(&path).expect("open sample PSV");
+            while let Some(psv) = reader.next_psv().expect("read sample PSV") {
+                let mut board = psv.decode();
+                if board.score < 2000 {
+                    board.score = board.score.min(1000);
+                    boards.push(board);
+                }
+            }
+            boards.truncate(96);
+            let mut expected_loss = 0.0;
+            let mut expected_accuracy = (0, 0);
+            let expected: Vec<_> = boards
+                .chunks(16)
+                .map(|boards| {
+                    let mut batch = Batch::with_capacity(16, spec);
+                    let mut buckets = Vec::new();
+                    for board in boards {
+                        batch.push_decoded(board).unwrap();
+                        buckets.push(i32::from(shogi_features::kingrank9_bucket_board(board)));
+                    }
+                    let out = MockBackend::new()
+                        .validate_step(&batch, &buckets, 0.5, loss)
+                        .unwrap();
+                    expected_loss += out.weighted_loss_sum;
+                    let (correct, counted) = sign_agreement(&out.net_output, &batch);
+                    expected_accuracy.0 += correct;
+                    expected_accuracy.1 += counted;
+                    (batch, buckets)
+                })
+                .collect();
+            for threads in [0, 1, 3, 16, 100] {
+                let set = HeldoutSet::load(
+                    &path,
+                    16,
+                    Some(2000),
+                    Some(1000),
+                    None,
+                    &BucketMode::KingRank9,
+                    spec,
+                    9,
+                )
+                .expect("load held-out set")
+                .with_decode_threads(threads);
+                let batches = decoded_batches(&set);
+                assert_eq!(batches.len(), expected.len());
+                for ((batch, buckets), (reference, reference_buckets)) in
+                    batches.iter().zip(&expected)
+                {
+                    assert_eq!(buckets, reference_buckets);
+                    assert_eq!(batch.n_positions, reference.n_positions);
+                    assert_eq!(batch.nnz, reference.nnz);
+                    assert_eq!(batch.score, reference.score);
+                    assert_eq!(batch.wdl, reference.wdl);
+                    for (i, &nnz) in batch.nnz.iter().enumerate() {
+                        let start = i * batch.max_active;
+                        let row = start..start + nnz as usize;
+                        assert_eq!(
+                            batch.stm_indices[row.clone()],
+                            reference.stm_indices[row.clone()]
+                        );
+                        assert_eq!(batch.nstm_indices[row.clone()], reference.nstm_indices[row]);
+                    }
+                }
+                for _ in 0..2 {
+                    let report = set.evaluate(&mut MockBackend::new(), 0.5, loss).unwrap();
+                    assert_eq!(report.mean_loss.to_bits(), (expected_loss / 96.0).to_bits());
+                    assert_eq!(report.n_counted, expected_accuracy.1);
+                    assert_eq!(
+                        report.accuracy.to_bits(),
+                        (expected_accuracy.0 as f64 / expected_accuracy.1 as f64).to_bits()
+                    );
+                }
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn heldout_iteration_stops_at_the_first_visitor_error() {
         let set = HeldoutSet::load(
             &sample_psv_path(),
             16,
             None,
             None,
-            40,
-            &progress,
+            None,
+            &BucketMode::KingRank9,
             test_spec(),
             9,
         )
         .expect("load held-out set");
-        assert_eq!(set.n_batches(), 3);
-        assert_eq!(set.n_positions(), 48);
+        let mut visited = 0;
+        let err = set
+            .for_each_batch(|_, _| {
+                visited += 1;
+                Err(io::Error::other("stop"))
+            })
+            .unwrap_err();
+        assert_eq!(err.to_string(), "stop");
+        assert_eq!(visited, 1);
+    }
+
+    #[test]
+    fn heldout_weighted_loss_is_independent_of_batch_size() {
+        let path = sample_psv_variant("weighted-loss", 48, |index, record| {
+            let score = if index < 32 { 1_i16 } else { 3 };
+            record[32..34].copy_from_slice(&score.to_le_bytes());
+        });
+        let make_set = |batch_size| {
+            HeldoutSet::load(
+                &path,
+                batch_size,
+                None,
+                None,
+                None,
+                &BucketMode::KingRank9,
+                test_spec(),
+                9,
+            )
+            .expect("load held-out set")
+        };
+        let loss = LossKind::Wrm {
+            nnue2score: 600.0,
+            in_scaling: 340.0,
+            in_offset: 270.0,
+            target_offset: 270.0,
+            target_scaling: 380.0,
+            pow_exp: 2.0,
+            qp_asymmetry: 0.0,
+            weight_boost_w1: 1.0,
+            weight_boost_w2: 0.5,
+        };
+        let evaluate = |batch_size| {
+            make_set(batch_size)
+                .evaluate(&mut MockBackend::new(), 0.5, loss)
+                .expect("evaluate weighted loss")
+                .mean_loss
+        };
+        assert_eq!(evaluate(32), evaluate(48));
+        assert_eq!(evaluate(48), 5.0);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn heldout_set_stops_at_eof_when_file_smaller_than_requested() {
-        // test_positions を file 件数より大きく要求しても、EOF で打ち切られ
-        // 満タン batch 分だけ (100 / 16 = 6 batch) になる (wrap で水増ししない)。
-        let progress = ShogiProgressKPAbs;
         let set = HeldoutSet::load(
             &sample_psv_path(),
-            16,
+            64,
             None,
             None,
-            100_000,
-            &progress,
+            Some(100_000),
+            &ShogiProgressKPAbs,
             test_spec(),
             9,
         )
         .expect("load held-out set");
-        assert_eq!(set.n_batches(), 6);
+        assert_eq!(set.n_batches(), 2);
         assert_eq!(set.n_positions(), 96);
+        let batches = decoded_batches(&set);
+        assert_eq!(batches[1].0.n_positions, 32);
+        assert_eq!(batches[1].1.len(), 32);
+    }
+
+    #[test]
+    fn heldout_set_without_limit_uses_every_usable_position() {
+        let load = |test_positions| {
+            HeldoutSet::load(
+                &sample_psv_path(),
+                64,
+                None,
+                None,
+                test_positions,
+                &ShogiProgressKPAbs,
+                test_spec(),
+                9,
+            )
+            .expect("load held-out set")
+        };
+        let whole = load(None);
+        assert_eq!(whole.n_positions(), 96);
+        assert_eq!(whole.n_batches(), 2);
+        assert_eq!(whole.n_positions(), load(Some(100_000)).n_positions());
     }
 
     #[test]
@@ -504,13 +858,13 @@ mod tests {
             16,
             None,
             Some(10),
-            96,
+            Some(96),
             &progress,
             test_spec(),
             9,
         )
         .expect("load held-out set");
-        for (batch, _) in &set.batches {
+        for (batch, _) in &decoded_batches(&set) {
             for bi in 0..batch.n_positions {
                 assert!(
                     batch.score[bi].abs() <= 10.0,
@@ -523,64 +877,139 @@ mod tests {
 
     #[test]
     fn heldout_set_load_from_range_reads_tail_records() {
-        // sample.psv は 100 records。末尾 30 records (offset 2800..4000) を
-        // range 指定して読み、batch_size 16 で test_positions 30 → 切り上げ
-        // 2 batch (= 32 pos 要求) を試す。range には 30 records しか無いので
-        // EOF 打ち切りで満タン batch は 1 個 (16 pos)。
-        let progress = ShogiProgressKPAbs;
+        let path = sample_psv_variant("tail", 100, |index, record| {
+            record[32..34].copy_from_slice(&(index as i16).to_le_bytes());
+        });
         let set = HeldoutSet::load_from_range(
-            &sample_psv_path(),
-            2800,
-            4000,
-            16,
+            &path,
+            45 * PSV_RECORD_BYTES,
+            100 * PSV_RECORD_BYTES,
+            32,
             None,
             None,
-            30,
-            &progress,
+            Some(100),
+            &ShogiProgressKPAbs,
             test_spec(),
             9,
         )
         .expect("load tail range");
-        assert_eq!(set.n_batches(), 1, "EOF で 2 batch 目は埋まらない");
+        assert_eq!(set.n_batches(), 2);
+        assert_eq!(set.n_positions(), 48);
+        let batches = decoded_batches(&set);
+        assert_eq!(batches[0].0.score[0], 45.0);
+        let last = &batches[1].0;
+        assert_eq!(last.n_positions, 16);
+        assert_eq!(last.score[15], 92.0);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn tree_sample_heldout_rejects_marks_before_filtering() {
+        let path = sample_psv_variant("tree-heldout", 16, |index, record| {
+            record[39] = if index == 8 { 2 } else { 0 };
+            record[32..34].copy_from_slice(&300_i16.to_le_bytes());
+        });
+        for start in [0, 8 * PSV_RECORD_BYTES] {
+            let err = HeldoutSet::load_from_range_with_score_sources(
+                &[&path],
+                start,
+                16 * PSV_RECORD_BYTES,
+                16,
+                Some(200),
+                None,
+                Some(16),
+                &BucketMode::KingRank9,
+                test_spec(),
+                9,
+                LabelOptions {
+                    score_source: None,
+                    tree_sample_eval_only: true,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("held-out PSV record 8"));
+            assert!(err.to_string().contains(&path.display().to_string()));
+        }
+        HeldoutSet::load(
+            &path,
+            16,
+            None,
+            None,
+            Some(16),
+            &BucketMode::KingRank9,
+            test_spec(),
+            9,
+        )
+        .unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn tree_sample_flag_accepts_hcpe_heldout() {
+        let hcpe = sample_psv_path().with_file_name("sample.hcpe");
+        let set = HeldoutSet::load_from_range_with_score_sources(
+            &[&hcpe],
+            0,
+            16 * 38,
+            16,
+            None,
+            None,
+            Some(16),
+            &BucketMode::KingRank9,
+            test_spec(),
+            9,
+            LabelOptions {
+                score_source: None,
+                tree_sample_eval_only: true,
+            },
+        )
+        .unwrap();
         assert_eq!(set.n_positions(), 16);
     }
 
     #[test]
+    fn sign_agreement_excludes_eval_only_rows() {
+        let batch = batch_with_wdl(&[crate::dataloader::EVAL_ONLY_WDL, 1.0, 0.0]);
+        assert_eq!(sign_agreement(&[1.0, 1.0, -1.0], &batch), (2, 2));
+    }
+
+    #[test]
     fn tail_heldout_applies_gated_dual_label_scores() {
-        let path = sample_psv_variant("dual-tail", 16, |index, record| {
+        let path = sample_psv_variant("dual-tail", 24, |index, record| {
             let base = 100 + index as i16;
             let dl = 1000 + index as i16;
             record[32..34].copy_from_slice(&base.to_le_bytes());
             record[34..36].copy_from_slice(&dl.to_le_bytes());
-            record[39] = u8::from(index == 8 || index == 15);
+            record[39] = u8::from(index == 8 || index == 23);
         });
         let set = HeldoutSet::load_from_range_with_score_sources(
-            &path,
+            &[&path],
             8 * PSV_RECORD_BYTES,
-            16 * PSV_RECORD_BYTES,
-            8,
+            24 * PSV_RECORD_BYTES,
+            16,
             None,
             None,
-            8,
+            Some(16),
             &BucketMode::KingRank9,
             test_spec(),
             9,
             Some(ScoreSource::DualLabel(DualLabelMode::Gated)),
         )
         .expect("load dual-label tail held-out set");
-        let scores = &set.batches[0].0.score[..8];
+        let scores = &decoded_batches(&set)[0].0.score;
         assert_eq!(scores[0], 108.0, "gate bit preserves the first base score");
-        assert_eq!(scores[7], 115.0, "gate bit preserves the last base score");
+        assert_eq!(scores[15], 123.0, "gate bit preserves the last base score");
         assert_eq!(
-            &scores[1..7],
-            &[1009.0, 1010.0, 1011.0, 1012.0, 1013.0, 1014.0]
+            scores[1..15],
+            (1009..1023).map(|score| score as f32).collect::<Vec<_>>()
         );
         let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn external_test_data_load_keeps_base_psv_scores() {
-        let path = sample_psv_variant("external-base", 8, |index, record| {
+        let path = sample_psv_variant("external-base", 16, |index, record| {
             let base = 200 + index as i16;
             let dl = -1000 - index as i16;
             record[32..34].copy_from_slice(&base.to_le_bytes());
@@ -589,18 +1018,18 @@ mod tests {
         });
         let set = HeldoutSet::load(
             &path,
-            8,
+            16,
             None,
             None,
-            8,
+            Some(16),
             &BucketMode::KingRank9,
             test_spec(),
             9,
         )
         .expect("load external test data as plain PSV");
         assert_eq!(
-            &set.batches[0].0.score[..8],
-            &[200.0, 201.0, 202.0, 203.0, 204.0, 205.0, 206.0, 207.0]
+            decoded_batches(&set)[0].0.score,
+            (200..216).map(|score| score as f32).collect::<Vec<_>>()
         );
         let _ = std::fs::remove_file(path);
     }
@@ -616,37 +1045,42 @@ mod tests {
             16,
             None,
             None,
-            16,
+            Some(16),
             &progress,
             test_spec(),
             9,
         )
         .expect_err("empty range should error");
         assert!(
-            err.to_string().contains("fewer than batch_size"),
+            err.to_string().contains("at least 16 usable positions"),
             "got: {err}"
         );
     }
 
     #[test]
-    fn heldout_set_errors_when_file_too_small_for_one_batch() {
-        // batch_size 200 > sample.psv 100 records → 満タン batch を 1 個も作れず error。
-        let progress = ShogiProgressKPAbs;
-        let err = HeldoutSet::load(
-            &sample_psv_path(),
-            200,
-            None,
-            None,
-            200,
-            &progress,
-            test_spec(),
-            9,
-        )
-        .expect_err("too-small test file should error");
-        assert!(
-            err.to_string().contains("fewer than batch_size"),
-            "got: {err}"
-        );
+    fn heldout_set_requires_at_least_one_tile() {
+        let path = sample_psv_variant("below-tile", 20, |index, record| {
+            let score = if index < 15 { 0_i16 } else { 300 };
+            record[32..34].copy_from_slice(&score.to_le_bytes());
+        });
+        for (limit, drop_abs) in [(100, Some(300)), (15, None)] {
+            let err = HeldoutSet::load(
+                &path,
+                32,
+                drop_abs,
+                None,
+                Some(limit),
+                &ShogiProgressKPAbs,
+                test_spec(),
+                9,
+            )
+            .expect_err("fewer than one tile should error");
+            assert!(
+                err.to_string().contains("at least 16 usable positions"),
+                "{err}"
+            );
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -660,7 +1094,7 @@ mod tests {
                 16,
                 None,
                 None,
-                16,
+                Some(16),
                 &progress,
                 test_spec(),
                 9,
@@ -670,8 +1104,9 @@ mod tests {
         let psv = load(&sample_psv_path(), PSV_RECORD_BYTES);
         let hcpe = load(&sample_psv_path().with_extension("hcpe"), 38);
         assert_eq!(hcpe.n_positions(), 16);
-        let (psv_batch, psv_buckets) = &psv.batches[0];
-        let (hcpe_batch, hcpe_buckets) = &hcpe.batches[0];
+        let (psv, hcpe) = (decoded_batches(&psv), decoded_batches(&hcpe));
+        let (psv_batch, psv_buckets) = &psv[0];
+        let (hcpe_batch, hcpe_buckets) = &hcpe[0];
         assert_eq!(psv_buckets, hcpe_buckets);
         assert_eq!(psv_batch.score, hcpe_batch.score);
         assert_eq!(psv_batch.wdl, hcpe_batch.wdl);
@@ -691,13 +1126,13 @@ mod tests {
         std::fs::write(&scores, &replacement).unwrap();
         let load = |path: &Path, record_bytes: u64| {
             HeldoutSet::load_from_range_with_score_sources(
-                path,
+                &[path],
                 70 * record_bytes,
                 100 * record_bytes,
                 16,
                 None,
                 None,
-                16,
+                Some(16),
                 &progress,
                 test_spec(),
                 9,
@@ -712,8 +1147,9 @@ mod tests {
         let hcpe = load(&sample_psv_path().with_extension("hcpe"), 38);
         let _ = std::fs::remove_file(&scores);
         let expected: Vec<f32> = (70..86_i16).map(|i| f32::from(i * 3)).collect();
-        assert_eq!(hcpe.batches[0].0.score[..16], expected[..]);
-        assert_eq!(psv.batches[0].0.score, hcpe.batches[0].0.score);
-        assert_eq!(psv.batches[0].0.stm_indices, hcpe.batches[0].0.stm_indices);
+        let (psv, hcpe) = (decoded_batches(&psv), decoded_batches(&hcpe));
+        assert_eq!(hcpe[0].0.score[..16], expected[..]);
+        assert_eq!(psv[0].0.score, hcpe[0].0.score);
+        assert_eq!(psv[0].0.stm_indices, hcpe[0].0.stm_indices);
     }
 }

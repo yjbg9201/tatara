@@ -10,22 +10,24 @@
 //! ## 設計のポイント
 //!
 //! - **WDL blend は GPU 側 (`loss_wdl` / `loss_wrm` kernel) で fuse する**ため、
-//!   本 dataloader は `score` (raw cp) と `wdl` (game result `{0, 0.5, 1}`) を
+//!   本 dataloader は `score` (raw cp) と `wdl` (game result `{-1 = score only, 0, 0.5, 1}`) を
 //!   別 buffer に保持する (data-layer での blend pre-compute は行わない)
 //! - sparse index は feature set の最大 active 数 (`FeatureSetSpec::max_active`)
 //!   で固定容量を持つ。有効 slot は position ごとの `nnz` で決まり、下流 kernel は
 //!   `nnz` までしか走査しない。実長超の slot の内容は未規定 (`Batch` reuse で前 batch
 //!   の残骸が残りうる) — `-1` / 範囲外 index の防御 skip は残すが、正しさは `nnz`
-//!   打ち切りが担保する
+//!   打ち切りが担保する。`nnz` の内側の `-1` は、もう片方の視点にだけ特徴がある slot を表し、
+//!   下流 kernel は読み飛ばす
 //! - 並列 prefetch は `std::thread::spawn` + `std::sync::mpsc::sync_channel` の
 //!   minimal wrapper として [`PrefetchedLoader`] (single-thread worker) と
 //!   [`BucketedPrefetchedLoader`] (multi-worker + ring-buffer pool + bucket
 //!   同時計算) を提供する
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -65,14 +67,29 @@ impl TeacherFormat {
     /// file の不在は open 時の error に任せる。
     pub fn for_path(path: &Path) -> io::Result<Self> {
         let named = is_hcpe_path(path);
+        let compressed = crate::zstd_psv::is_zstd_path(path);
+        if compressed
+            && path
+                .file_stem()
+                .is_some_and(|stem| is_hcpe_path(Path::new(stem)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "compressed HCPE is not supported (only *.psv.zst): {}",
+                    path.display()
+                ),
+            ));
+        }
         if let Ok(target) = path.canonicalize()
-            && is_hcpe_path(&target) != named
+            && (is_hcpe_path(&target) != named
+                || crate::zstd_psv::is_zstd_path(&target) != compressed)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
                     "teacher file {} resolves to {}; the two names imply different formats \
-                     (PSV or HCPE), so the format is ambiguous",
+                     (PSV, compressed PSV or HCPE), so the format is ambiguous",
                     path.display(),
                     target.display()
                 ),
@@ -96,6 +113,110 @@ impl TeacherFormat {
     }
 }
 
+/// An independently wrapping teacher and its expected fraction of training positions.
+#[derive(Clone, Debug)]
+pub struct MixSource {
+    pub path: PathBuf,
+    pub rate: f64,
+    pub score_drop_abs: Option<i32>,
+    pub score_clamp_abs: Option<i16>,
+    pub keep_rate: Option<f64>,
+    pub dual_label_psv: Option<DualLabelMode>,
+    pub score_override: Option<PathBuf>,
+}
+
+impl MixSource {
+    pub fn new(path: PathBuf, rate: f64) -> Self {
+        Self {
+            path,
+            rate,
+            score_drop_abs: None,
+            score_clamp_abs: None,
+            keep_rate: None,
+            dual_label_psv: None,
+            score_override: None,
+        }
+    }
+
+    fn score_source(&self) -> Option<ScoreSource<&Path>> {
+        if let Some(scores) = self.score_override.as_deref() {
+            Some(ScoreSource::Sidecar { scores, mask: None })
+        } else {
+            self.dual_label_psv.map(ScoreSource::DualLabel)
+        }
+    }
+}
+
+pub fn validate_mix_sources(sources: &[MixSource]) -> io::Result<()> {
+    let mut total = 0.0;
+    for source in sources {
+        if source.dual_label_psv.is_some() && source.score_override.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "mixed teacher {} cannot combine dual labels and a score override",
+                    source.path.display()
+                ),
+            ));
+        }
+        LabelOptions::from(source.score_source())
+            .validate_format(TeacherFormat::for_path(&source.path)?, &source.path)?;
+        if !source.rate.is_finite() || source.rate <= 0.0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--mix-rate must be finite and greater than zero",
+            ));
+        }
+        if source
+            .keep_rate
+            .is_some_and(|rate| !crate::sampling::valid_rate(rate))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--mix-keep-rate must be finite and in [0, 1]",
+            ));
+        }
+        total += source.rate;
+    }
+    if total >= 1.0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the sum of --mix-rate values must be less than one",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_score_limits(
+    score_drop_abs: Option<i32>,
+    score_clamp_abs: Option<i16>,
+) -> io::Result<()> {
+    if let Some(t) = score_drop_abs
+        && t < 1
+    {
+        return Err(io::Error::other(format!(
+            "score_drop_abs must be >= 1 (got {t}); a non-positive threshold would drop every position"
+        )));
+    }
+    if let Some(c) = score_clamp_abs
+        && c < 1
+    {
+        return Err(io::Error::other(format!(
+            "score_clamp_abs must be >= 1 (got {c}); a non-positive bound would saturate \
+             every score to it"
+        )));
+    }
+    if let (Some(t), Some(c)) = (score_drop_abs, score_clamp_abs)
+        && i64::from(c) >= i64::from(t)
+    {
+        return Err(io::Error::other(format!(
+            "score_clamp_abs ({c}) must be < score_drop_abs ({t}); every position surviving \
+             the drop filter already has |score| < {t}, so the clamp would never fire"
+        )));
+    }
+    Ok(())
+}
+
 /// 学習 stream を流れる 1 局面分の教師 record。どちらの形式も手番側視点の score を
 /// bytes 32-33 に持つため、score の上書き・drop・clamp は形式によらず同じ意味になる。
 #[derive(Clone, Copy)]
@@ -105,6 +226,14 @@ pub(crate) enum TeacherRecord {
 }
 
 impl TeacherRecord {
+    fn sampling_probability(&self, sampling: &crate::sampling::Sampling) -> f64 {
+        sampling.keep_rate
+            * match self {
+                Self::Psv(psv) => sampling.ply_rate(psv.game_ply()),
+                Self::Hcpe(_) => 1.0,
+            }
+    }
+
     pub(crate) fn score(&self) -> i16 {
         match self {
             Self::Psv(psv) => psv.score(),
@@ -171,6 +300,82 @@ impl ScoreSource<&Path> {
     }
 }
 
+/// Label interpretation shared by training and held-out readers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LabelOptions<'a> {
+    pub score_source: Option<ScoreSource<&'a Path>>,
+    pub tree_sample_eval_only: bool,
+}
+
+impl<'a> From<Option<ScoreSource<&'a Path>>> for LabelOptions<'a> {
+    fn from(score_source: Option<ScoreSource<&'a Path>>) -> Self {
+        Self {
+            score_source,
+            tree_sample_eval_only: false,
+        }
+    }
+}
+
+pub const EVAL_ONLY_GAME_RESULT: i8 = i8::MIN;
+pub use gpu_kernels::pointwise::EVAL_ONLY_WDL;
+const TREE_SAMPLE_PADDING_BIT: u8 = 2;
+
+impl LabelOptions<'_> {
+    pub(crate) fn validate_format(self, format: TeacherFormat, path: &Path) -> io::Result<()> {
+        if format == TeacherFormat::Hcpe {
+            if self.tree_sample_eval_only {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "--tree-sample-eval-only requires PSV input; HCPE has no padding mark: {}",
+                        path.display()
+                    ),
+                ));
+            }
+            if matches!(self.score_source, Some(ScoreSource::DualLabel(_))) {
+                return Err(dual_label_requires_psv(path));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_tree_sample(
+        self,
+        psv: &mut PackedSfenValue,
+        record_index: u64,
+        path: &Path,
+        heldout: bool,
+    ) -> io::Result<bool> {
+        if !self.tree_sample_eval_only {
+            return Ok(false);
+        }
+        let padding = psv.as_bytes_mut()[39];
+        if padding & !3 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "PSV record {record_index} in {} has non-zero reserved padding bits: 0x{padding:02x}",
+                    path.display()
+                ),
+            ));
+        }
+        let marked = padding & TREE_SAMPLE_PADDING_BIT != 0;
+        if marked {
+            if heldout {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "held-out PSV record {record_index} in {} is marked as a tree sample and has no WDL label",
+                        path.display()
+                    ),
+                ));
+            }
+            psv.as_bytes_mut()[38] = EVAL_ONLY_GAME_RESULT as u8;
+        }
+        Ok(marked)
+    }
+}
+
 impl DualLabelMode {
     pub const fn canonical_name(self) -> &'static str {
         match self {
@@ -186,11 +391,21 @@ impl DualLabelMode {
         record_index: u64,
         path: &Path,
     ) -> io::Result<()> {
+        self.apply_with_tree_samples(psv, record_index, path, false)
+    }
+
+    fn apply_with_tree_samples(
+        self,
+        psv: &mut PackedSfenValue,
+        record_index: u64,
+        path: &Path,
+        tree_sample_eval_only: bool,
+    ) -> io::Result<()> {
         let (dl_score, gate) = {
             let bytes = psv.as_bytes_mut();
             (i16::from_le_bytes([bytes[34], bytes[35]]), bytes[39])
         };
-        if gate & !1 != 0 {
+        if gate & !(if tree_sample_eval_only { 3 } else { 1 }) != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -206,29 +421,108 @@ impl DualLabelMode {
     }
 }
 
-/// Streaming reader for a score sidecar aligned to the records of one PSV or HCPE file.
-/// The optional bitmap uses LSB-first bits; a set bit preserves the PSV score.
+#[derive(Debug)]
+struct BitmapReader {
+    path: PathBuf,
+    kind: &'static str,
+    bytes: BufReader<File>,
+    byte_index: u64,
+    byte: u8,
+}
+
+impl BitmapReader {
+    fn new(
+        path: &Path,
+        kind: &'static str,
+        data: &Path,
+        records: u64,
+        start_record: u64,
+    ) -> io::Result<Self> {
+        let mut file = File::open(path).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("failed opening {kind} {}: {err}", path.display()),
+            )
+        })?;
+        let expected = records.div_ceil(8);
+        let actual = file.metadata()?.len();
+        if actual != expected {
+            return Err(io::Error::other(format!(
+                "{kind} {} has size {actual} bytes, expected {expected} bytes for {records} records of {}",
+                path.display(),
+                data.display()
+            )));
+        }
+        if !records.is_multiple_of(8) {
+            file.seek(SeekFrom::Start(expected - 1))?;
+            let mut final_byte = [0];
+            file.read_exact(&mut final_byte)?;
+            if final_byte[0] >> (records % 8) != 0 {
+                return Err(io::Error::other(format!(
+                    "{kind} {} has non-zero unused bits in its final byte",
+                    path.display()
+                )));
+            }
+        }
+        file.seek(SeekFrom::Start(start_record / 8))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            kind,
+            bytes: BufReader::with_capacity(MIB_BYTES, file),
+            byte_index: u64::MAX,
+            byte: 0,
+        })
+    }
+
+    fn seek_to(&mut self, record_index: u64) -> io::Result<()> {
+        self.bytes.seek(SeekFrom::Start(record_index / 8))?;
+        self.byte_index = u64::MAX;
+        Ok(())
+    }
+
+    // Call for each consecutive physical record after opening or seeking.
+    fn bit(&mut self, record_index: u64) -> io::Result<bool> {
+        let byte_index = record_index / 8;
+        if self.byte_index != byte_index {
+            self.bytes
+                .read_exact(std::slice::from_mut(&mut self.byte))
+                .map_err(|err| {
+                    io::Error::new(
+                        err.kind(),
+                        format!(
+                            "failed reading {} {}: {err}",
+                            self.kind,
+                            self.path.display()
+                        ),
+                    )
+                })?;
+            self.byte_index = byte_index;
+        }
+        Ok(self.byte & (1 << (record_index % 8)) != 0)
+    }
+}
+
+/// Streaming reader for a score sidecar aligned to PSV or HCPE records.
+/// A set bit in the optional LSB-first bitmap preserves the teacher score.
 #[derive(Debug)]
 pub(crate) struct ScoreOverrideReader {
     score_path: PathBuf,
-    mask_path: Option<PathBuf>,
     scores: BufReader<File>,
-    mask: Option<BufReader<File>>,
+    mask: Option<BitmapReader>,
     record_index: u64,
-    mask_byte_index: u64,
-    mask_byte: u8,
 }
 
 impl ScoreOverrideReader {
     pub(crate) fn new(
-        data_path: &Path,
+        data_paths: &[impl AsRef<Path>],
         score_path: &Path,
         mask_path: Option<&Path>,
         start_offset: u64,
     ) -> io::Result<Self> {
-        let format = TeacherFormat::for_path(data_path)?;
+        let data_path = &teacher_data_label(data_paths);
+        let format = teacher_format(data_paths)?;
         let record_bytes = format.record_bytes();
-        let data_size = std::fs::metadata(data_path)?.len();
+        let data_size = teacher_data_bytes(data_paths)?;
         if !data_size.is_multiple_of(record_bytes) {
             return Err(io::Error::other(format!(
                 "data file {} size {data_size} is not a multiple of {} record size ({record_bytes} bytes)",
@@ -254,53 +548,34 @@ impl ScoreOverrideReader {
                 data_path.display()
             )));
         }
-        if let Some(path) = mask_path {
-            let expected_mask_size = records.div_ceil(8);
-            let actual_mask_size = std::fs::metadata(path)?.len();
-            if actual_mask_size != expected_mask_size {
-                return Err(io::Error::other(format!(
-                    "score override mask {} size {actual_mask_size} does not match data file {}: expected {expected_mask_size} bytes for {records} records",
-                    path.display(),
-                    data_path.display()
-                )));
-            }
-            if !records.is_multiple_of(8) {
-                let mut file = File::open(path)?;
-                file.seek(SeekFrom::Start(expected_mask_size - 1))?;
-                let mut final_byte = [0_u8; 1];
-                file.read_exact(&mut final_byte)?;
-                let used_mask = (1_u16 << (records % 8)) as u8 - 1;
-                if final_byte[0] & !used_mask != 0 {
-                    return Err(io::Error::other(format!(
-                        "score override mask {} has non-zero unused bits in its final byte",
-                        path.display()
-                    )));
-                }
-            }
-        }
         let mut reader = Self {
             score_path: score_path.to_path_buf(),
-            mask_path: mask_path.map(Path::to_path_buf),
-            scores: BufReader::with_capacity(1024 * 1024, File::open(score_path)?),
-            mask: match mask_path {
-                Some(path) => Some(BufReader::with_capacity(1024 * 1024, File::open(path)?)),
-                None => None,
-            },
-            record_index: 0,
-            mask_byte_index: u64::MAX,
-            mask_byte: 0,
+            scores: BufReader::with_capacity(MIB_BYTES, File::open(score_path)?),
+            mask: mask_path
+                .map(|path| {
+                    BitmapReader::new(
+                        path,
+                        "score override mask",
+                        data_path,
+                        records,
+                        start_offset / record_bytes,
+                    )
+                })
+                .transpose()?,
+            record_index: start_offset / record_bytes,
         };
-        reader.seek_to(start_offset / record_bytes)?;
+        reader
+            .scores
+            .seek(SeekFrom::Start(reader.record_index * 2))?;
         Ok(reader)
     }
 
     pub(crate) fn seek_to(&mut self, record_index: u64) -> io::Result<()> {
         self.scores.seek(SeekFrom::Start(record_index * 2))?;
         if let Some(mask) = &mut self.mask {
-            mask.seek(SeekFrom::Start(record_index / 8))?;
+            mask.seek_to(record_index)?;
         }
         self.record_index = record_index;
-        self.mask_byte_index = u64::MAX;
         Ok(())
     }
 
@@ -324,27 +599,9 @@ impl ScoreOverrideReader {
                 ),
             )
         })?;
-        let preserve = if let Some(mask) = &mut self.mask {
-            let byte_index = self.record_index / 8;
-            if self.mask_byte_index != byte_index {
-                mask.read_exact(std::slice::from_mut(&mut self.mask_byte))
-                    .map_err(|err| {
-                        io::Error::new(
-                            err.kind(),
-                            format!(
-                                "failed reading score override mask {}: {err}",
-                                self.mask_path
-                                    .as_deref()
-                                    .expect("mask path is present")
-                                    .display()
-                            ),
-                        )
-                    })?;
-                self.mask_byte_index = byte_index;
-            }
-            self.mask_byte & (1 << (self.record_index % 8)) != 0
-        } else {
-            false
+        let preserve = match &mut self.mask {
+            Some(mask) => mask.bit(self.record_index)?,
+            None => false,
         };
         self.record_index += 1;
         Ok((!preserve).then(|| i16::from_le_bytes(score)))
@@ -436,24 +693,158 @@ impl HcpeFileLoader {
 }
 
 /// 拡張子で選んだ形式 ([`TeacherFormat`]) の教師 file を byte range で逐次読む。
-pub(crate) enum TeacherFileLoader {
+pub(crate) struct TeacherFileLoader {
+    current: TeacherFileRange,
+    checked_records: CheckedRecords,
+    pending_checks: std::collections::VecDeque<(usize, mpsc::Receiver<CheckedRecords>)>,
+    check_read_error: Option<io::Error>,
+    rest: std::vec::IntoIter<(PathBuf, u64, u64)>,
+    #[cfg(test)]
+    after_physical_record: Option<Box<dyn FnMut() + Send>>,
+}
+
+enum TeacherFileRange {
     Psv(PsvFileLoader),
     Hcpe(HcpeFileLoader),
 }
 
+impl TeacherFileRange {
+    fn open((path, start, end): (PathBuf, u64, u64)) -> io::Result<Self> {
+        Ok(match TeacherFormat::for_path(&path)? {
+            TeacherFormat::Psv => Self::Psv(PsvFileLoader::new_range(&path, start, end)?),
+            TeacherFormat::Hcpe => Self::Hcpe(HcpeFileLoader::new_range(&path, start, end)?),
+        })
+    }
+}
+
 impl TeacherFileLoader {
-    pub(crate) fn new_range(path: &Path, start: u64, end: u64) -> io::Result<Self> {
-        Ok(match TeacherFormat::for_path(path)? {
-            TeacherFormat::Psv => Self::Psv(PsvFileLoader::new_range(path, start, end)?),
-            TeacherFormat::Hcpe => Self::Hcpe(HcpeFileLoader::new_range(path, start, end)?),
+    pub(crate) fn new_range(paths: &[impl AsRef<Path>], start: u64, end: u64) -> io::Result<Self> {
+        let ranges = if let [path] = paths {
+            vec![(path.as_ref().to_path_buf(), start, end)]
+        } else {
+            let sizes = teacher_file_sizes(paths)?;
+            let total: u64 = sizes.iter().sum();
+            if start > end || end > total {
+                return Err(io::Error::other(format!(
+                    "teacher range [{start}, {end}) is outside the {total} bytes of {}",
+                    teacher_data_label(paths).display()
+                )));
+            }
+            let mut ranges = Vec::with_capacity(paths.len());
+            let mut offset = 0;
+            for (path, size) in paths.iter().zip(sizes) {
+                let local = |at: u64| at.clamp(offset, offset + size) - offset;
+                ranges.push((path.as_ref().to_path_buf(), local(start), local(end)));
+                offset += size;
+            }
+            ranges
+        };
+        let mut rest = ranges.into_iter();
+        let first = rest
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no teacher file given"))?;
+        Ok(Self {
+            current: TeacherFileRange::open(first)?,
+            checked_records: Default::default(),
+            pending_checks: Default::default(),
+            check_read_error: None,
+            rest,
+            #[cfg(test)]
+            after_physical_record: None,
         })
     }
 
     pub(crate) fn next_record(&mut self) -> io::Result<Option<TeacherRecord>> {
-        Ok(match self {
-            Self::Psv(loader) => loader.next_psv()?.map(TeacherRecord::Psv),
-            Self::Hcpe(loader) => loader.next_record()?.map(TeacherRecord::Hcpe),
-        })
+        self.next_record_cancellable(None)
+    }
+
+    #[inline(always)]
+    fn next_record_cancellable(
+        &mut self,
+        stop: Option<&AtomicBool>,
+    ) -> io::Result<Option<TeacherRecord>> {
+        loop {
+            check_input_cancelled(stop)?;
+            let record = match &mut self.current {
+                TeacherFileRange::Psv(loader) => loader.next_psv()?.map(TeacherRecord::Psv),
+                TeacherFileRange::Hcpe(loader) => loader.next_record()?.map(TeacherRecord::Hcpe),
+            };
+            if record.is_some() {
+                #[cfg(test)]
+                if let Some(after_record) = &mut self.after_physical_record {
+                    after_record();
+                }
+                return Ok(record);
+            }
+            check_input_cancelled(stop)?;
+            let Some(next) = self.rest.next() else {
+                return Ok(None);
+            };
+            self.current = TeacherFileRange::open(next)?;
+        }
+    }
+}
+
+pub fn teacher_format(paths: &[impl AsRef<Path>]) -> io::Result<TeacherFormat> {
+    let mut seen = None;
+    for path in paths {
+        let format = TeacherFormat::for_path(path.as_ref())?;
+        if seen.is_some_and(|seen| seen != format) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "teacher files mix PSV and HCPE: {}",
+                    teacher_data_label(paths).display()
+                ),
+            ));
+        }
+        seen = Some(format);
+    }
+    seen.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no teacher file given"))
+}
+
+fn teacher_file_sizes(paths: &[impl AsRef<Path>]) -> io::Result<Vec<u64>> {
+    let record_bytes = teacher_format(paths)?.record_bytes();
+    let mut sizes = Vec::with_capacity(paths.len());
+    for path in paths {
+        let size = teacher_file_bytes(path.as_ref())?;
+        if paths.len() > 1 && !size.is_multiple_of(record_bytes) {
+            return Err(io::Error::other(format!(
+                "teacher file {} size {size} is not a multiple of the record size \
+                 ({record_bytes} bytes), so it cannot be joined with other teacher files",
+                path.as_ref().display()
+            )));
+        }
+        sizes.push(size);
+    }
+    Ok(sizes)
+}
+
+/// Uncompressed size of one teacher file: the file size, or for a compressed PSV
+/// (`*.psv.zst`) the size of the PSV it decompresses to (read from its seek table).
+pub fn teacher_file_bytes(path: &Path) -> io::Result<u64> {
+    if crate::zstd_psv::is_zstd_path(path) {
+        crate::zstd_psv::psv_bytes(path)
+    } else {
+        Ok(std::fs::metadata(path)?.len())
+    }
+}
+
+/// Uncompressed size of the concatenated teacher files (see [`teacher_file_bytes`]).
+pub fn teacher_data_bytes(paths: &[impl AsRef<Path>]) -> io::Result<u64> {
+    Ok(teacher_file_sizes(paths)?.iter().sum())
+}
+
+pub fn teacher_data_label(paths: &[impl AsRef<Path>]) -> PathBuf {
+    match paths {
+        [path] => path.as_ref().to_path_buf(),
+        _ => PathBuf::from(
+            paths
+                .iter()
+                .map(|path| path.as_ref().display().to_string())
+                .collect::<Vec<_>>()
+                .join(" + "),
+        ),
     }
 }
 
@@ -468,6 +859,7 @@ pub enum BucketMode {
     ProgressKpAbsQ16,
     /// 双方の玉段を手番視点に正規化した固定 9 bucket を使う。
     KingRank9,
+    Spec(shogi_features::BucketSpec),
 }
 
 impl BucketMode {
@@ -483,6 +875,7 @@ impl BucketMode {
             Self::ProgressKpAbs => "progresskpabs",
             Self::ProgressKpAbsQ16 => "progresskpabsq16",
             Self::KingRank9 => "kingrank9",
+            Self::Spec(_) => "spec",
         }
     }
 
@@ -501,7 +894,17 @@ impl BucketMode {
             "progresskpabsq16" => Some((Self::ProgressKpAbsQ16, false)),
             Self::LEGACY_PROGRESS_KPABS_NAME => Some((Self::ProgressKpAbs, true)),
             "kingrank9" => Some((Self::KingRank9, false)),
-            _ => None,
+            _ => name
+                .strip_prefix("spec:")
+                .and_then(|s| s.parse().ok())
+                .map(|s| (Self::Spec(s), false)),
+        }
+    }
+
+    pub fn identity(self) -> String {
+        match self {
+            Self::Spec(spec) => format!("spec:{spec}"),
+            _ => self.canonical_name().to_string(),
         }
     }
 
@@ -509,6 +912,9 @@ impl BucketMode {
     /// 同一のエラー文・非推奨警告文を出すための単一パース点。alias 綴りのときは
     /// 呼び出し元がそのまま表示する警告文を `Some` で返す。
     pub fn parse_cli(name: &str) -> Result<(Self, Option<String>), String> {
+        if name.starts_with("spec:") {
+            return Err("use --bucket-mode spec with --bucket-spec <spec>".into());
+        }
         match Self::parse(name) {
             Some((mode, true)) => {
                 let warning = format!(
@@ -533,6 +939,7 @@ impl BucketMode {
             Self::ProgressKpAbs => ShogiProgressKPAbs.bucket_board(board, num_buckets),
             Self::ProgressKpAbsQ16 => ShogiProgressKPAbs.bucket_q16_board(board, num_buckets),
             Self::KingRank9 => kingrank9_bucket_board(board),
+            Self::Spec(spec) => spec.bucket_board(board),
         }
     }
 }
@@ -551,10 +958,11 @@ impl From<ShogiProgressKPAbs> for BucketMode {
 ///
 /// - `stm_indices` / `nstm_indices`: shape `[batch_size, max_active]` を flatten
 ///   (row-major、`bi * max_active + j` で参照)。有効 slot は各行の先頭 `nnz[bi]` 個で、
+///   片方の視点にだけ特徴がある slot はもう片方が `-1` になる。
 ///   実長超の slot の内容は未規定 (`reset` は clear せず、下流 kernel は `nnz` 打ち切りで
 ///   読まない)。`with_capacity` は初期値として `-1` を入れるが依存してはならない
 /// - `score`: raw cp (`PackedSfenValue::score` の i16 を f32 cast)
-/// - `wdl`: game result を `{0.0, 0.5, 1.0}` に正規化 (Loss → 0.0, Draw → 0.5,
+/// - `wdl`: game result を `{-1.0 = score only, 0.0, 0.5, 1.0}` に正規化 (Loss → 0.0, Draw → 0.5,
 ///   Win → 1.0)
 /// - `per_pos_norm`: batch averaging 用 weight (default 1.0、trainer 側で
 ///   override 可能)
@@ -571,12 +979,16 @@ pub struct Batch {
     pub max_active: usize,
     pub stm_indices: Vec<i32>,
     pub nstm_indices: Vec<i32>,
-    /// position ごとの実 active feature 数。stm / nstm は対称に emit されるため共通。
+    /// position ごとの有効 slot 数。stm / nstm で共通で、active feature 数が視点で異なるときは
+    /// 多いほうに合わせる。
     pub nnz: Vec<i32>,
     pub score: Vec<f32>,
     pub wdl: Vec<f32>,
     pub per_pos_norm: Vec<f32>,
     pub n_positions: usize,
+    /// Counts of delivered positions from the main teacher followed by each mixed teacher.
+    /// Empty when teacher mixing is disabled.
+    pub teacher_counts: Vec<u64>,
 }
 
 impl Batch {
@@ -595,10 +1007,11 @@ impl Batch {
             wdl: vec![0.0; batch_size],
             per_pos_norm: vec![1.0; batch_size],
             n_positions: 0,
+            teacher_counts: Vec::new(),
         }
     }
 
-    /// 既存 `Batch` を再利用 (alloc 削減)。`n_positions` を 0 に戻すだけの O(1) 操作。
+    /// 既存 `Batch` を再利用し、局面数と教師ごとの件数を 0 に戻す。
     /// `PsvFileLoader::fill_batch` と [`BucketedPrefetchedLoader`] の ring-buffer return
     /// path (消費済み `Batch` を pool channel 経由で worker に返して `reset()` で再利用)
     /// の両方で使われる。
@@ -612,6 +1025,7 @@ impl Batch {
     /// 観測されない。`per_pos_norm` Vec は下流が scalar `1/n_pos` を再計算するため未使用。
     pub fn reset(&mut self) {
         self.n_positions = 0;
+        self.teacher_counts.fill(0);
     }
 
     /// 1 position を batch に追加。`Ok(true)` 成功、`Ok(false)` は batch 満杯、
@@ -661,15 +1075,106 @@ impl Batch {
         }
 
         let bi = self.n_positions;
-        let row_off = bi * self.max_active;
+        let row = bi * self.max_active..(bi + 1) * self.max_active;
+        let written = BatchRow {
+            stm_indices: &mut self.stm_indices[row.clone()],
+            nstm_indices: &mut self.nstm_indices[row],
+            nnz: &mut self.nnz[bi],
+            score: &mut self.score[bi],
+            wdl: &mut self.wdl[bi],
+        }
+        .write(self.feature_set, board)?;
+        // overflow は `write` がエラーにするので `written <= max_active`、bin index は必ず範囲内。
+        if let Some(hist) = active_hist {
+            hist[written] += 1;
+        }
+        // per_pos_norm はデフォルト 1.0 (with_capacity 時に初期化済)。
 
-        let spec = self.feature_set;
+        self.n_positions += 1;
+        Ok(true)
+    }
+
+    /// batch を空にして `n` 局面を `threads` 本で並列に詰める。`fill(i, row)` が `i` 番目の
+    /// 局面を書くので、中身は `threads` によらない。`n <= batch_size` が前提。
+    pub(crate) fn fill_parallel(
+        &mut self,
+        n: usize,
+        threads: usize,
+        fill: impl Fn(usize, BatchRow<'_>) -> io::Result<()> + Sync,
+    ) -> io::Result<()> {
+        assert!(n <= self.batch_size);
+        self.reset();
         let max_active = self.max_active;
-        let stm_slice = &mut self.stm_indices[row_off..row_off + max_active];
-        let nstm_slice = &mut self.nstm_indices[row_off..row_off + max_active];
+        let chunk = n.div_ceil(threads.max(1)).max(1);
+        let fill = &fill;
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = self.stm_indices[..n * max_active]
+                .chunks_mut(chunk * max_active)
+                .zip(self.nstm_indices[..n * max_active].chunks_mut(chunk * max_active))
+                .zip(self.nnz[..n].chunks_mut(chunk))
+                .zip(self.score[..n].chunks_mut(chunk))
+                .zip(self.wdl[..n].chunks_mut(chunk))
+                .enumerate()
+                .map(|(c, ((((stm, nstm), nnz), score), wdl))| {
+                    scope.spawn(move || {
+                        let indices = stm
+                            .chunks_exact_mut(max_active)
+                            .zip(nstm.chunks_exact_mut(max_active));
+                        let labels = nnz.iter_mut().zip(score).zip(wdl);
+                        for (i, ((stm_indices, nstm_indices), ((nnz, score), wdl))) in
+                            indices.zip(labels).enumerate()
+                        {
+                            let row = BatchRow {
+                                stm_indices,
+                                nstm_indices,
+                                nnz,
+                                score,
+                                wdl,
+                            };
+                            fill(c * chunk + i, row)?;
+                        }
+                        Ok::<(), io::Error>(())
+                    })
+                })
+                .collect();
+            workers.into_iter().try_for_each(|worker| {
+                worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+        })?;
+        self.n_positions = n;
+        Ok(())
+    }
+
+    /// 詰めた position 数を返す (`n_positions` と同値)。
+    pub fn len(&self) -> usize {
+        self.n_positions
+    }
+
+    /// `n_positions == 0` 判定。
+    pub fn is_empty(&self) -> bool {
+        self.n_positions == 0
+    }
+}
+
+/// [`Batch`] の 1 局面分の書き込み先。
+pub(crate) struct BatchRow<'a> {
+    stm_indices: &'a mut [i32],
+    nstm_indices: &'a mut [i32],
+    nnz: &'a mut i32,
+    score: &'a mut f32,
+    wdl: &'a mut f32,
+}
+
+impl BatchRow<'_> {
+    /// 特徴・score・wdl を書き、実 active 数を返す。`max_active` を超えたら `Err`。
+    #[inline(always)]
+    pub(crate) fn write(self, spec: FeatureSetSpec, board: &ShogiBoard) -> io::Result<usize> {
+        let max_active = self.stm_indices.len();
         // `extract_active_features` は **実 active 数** を返す (cap 越えは書き込み
         // しないが戻り値には反映)。
-        let written = spec.extract_active_features(board, stm_slice, nstm_slice);
+        let written = spec.extract_active_features(board, self.stm_indices, self.nstm_indices);
         if written > max_active {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -681,38 +1186,20 @@ impl Batch {
                 ),
             ));
         }
-        // overflow 済み後なので `written <= max_active`、bin index は必ず範囲内。
-        if let Some(hist) = active_hist {
-            hist[written] += 1;
-        }
-        self.nnz[bi] = written as i32;
-
-        // score / wdl / norm
-        self.score[bi] = f32::from(board.score);
+        *self.nnz = written as i32;
+        *self.score = f32::from(board.score);
         // `ShogiBoard::result` は raw i8 (`{-1=Loss, 0=Draw, +1=Win}`、PSV wire
         // 形式 = `PackedSfenValue::game_result()` と同じ値)。これを WDL 軸の
         // `{0.0, 0.5, 1.0}` (Loss / Draw / Win) に sign-aware に map する
         // (`>0 → 1.0`, `<0 → 0.0`, `==0 → 0.5`)。`as u8 / 2.0` で直訳すると
         // Win=1 が誤って 0.5 に潰れるので必ず本 match を使うこと。
-        self.wdl[bi] = match board.result {
+        *self.wdl = match board.result {
+            EVAL_ONLY_GAME_RESULT => EVAL_ONLY_WDL,
             r if r > 0 => 1.0,
             r if r < 0 => 0.0,
             _ => 0.5,
         };
-        // per_pos_norm はデフォルト 1.0 (with_capacity 時に初期化済)。
-
-        self.n_positions += 1;
-        Ok(true)
-    }
-
-    /// 詰めた position 数を返す (`n_positions` と同値)。
-    pub fn len(&self) -> usize {
-        self.n_positions
-    }
-
-    /// `n_positions == 0` 判定。
-    pub fn is_empty(&self) -> bool {
-        self.n_positions == 0
+        Ok(written)
     }
 }
 
@@ -729,8 +1216,9 @@ impl Batch {
 /// が 1 record 分に満たなくなった時点で EOF として `Ok(None)` を返す。
 pub struct PsvFileLoader {
     /// `Take` が raw read 自体を range 長で打ち切るため、BufReader の先読みが
-    /// `end_offset` を越えて file を読むことはない。
-    reader: BufReader<io::Take<File>>,
+    /// `end_offset` を越えて file を読むことはない。圧縮 PSV は range 内の frame だけを
+    /// 展開する。
+    reader: BufReader<PsvBytes>,
     eof: bool,
     path: PathBuf,
     /// 残りどれだけ読めるか (byte)。range 末尾に達したら 1 record 分を切らず
@@ -738,32 +1226,49 @@ pub struct PsvFileLoader {
     remaining_bytes: u64,
 }
 
+/// Byte source of [`PsvFileLoader`]: an uncompressed PSV range, or the decompressed bytes of
+/// a compressed PSV range.
+enum PsvBytes {
+    Plain(io::Take<File>),
+    Zstd(crate::zstd_psv::ZstdPsvReader),
+}
+
+impl Read for PsvBytes {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(reader) => reader.read(buf),
+            Self::Zstd(reader) => reader.read(buf),
+        }
+    }
+}
+
 impl PsvFileLoader {
     /// `path` の PSV file 全体を open。`new_range(path, 0, file_size)` と等価。
+    /// `*.psv.zst` は圧縮 PSV として読み、size は展開後の PSV の byte 数で数える。
     pub fn new<P: AsRef<Path>>(path: P) -> io::Result<Self> {
-        let path_ref = path.as_ref();
-        let file = File::open(path_ref)?;
-        let file_size = file.metadata()?.len();
-        Self::open_range(path_ref, file, file_size, 0, file_size)
+        Self::open_range(path.as_ref(), 0, None)
     }
 
     /// `path` の PSV file を `[start, end)` の byte range で open。range は
     /// [`PSV_RECORD_BYTES`] の倍数でなければならず、`end > file_size` /
     /// `start > end` も error。`start == end` (空 range) は許可し即 EOF。
+    /// 圧縮 PSV の range は展開後の PSV の byte offset で指定する。
     pub fn new_range<P: AsRef<Path>>(path: P, start: u64, end: u64) -> io::Result<Self> {
-        let path_ref = path.as_ref();
-        let file = File::open(path_ref)?;
-        let file_size = file.metadata()?.len();
-        Self::open_range(path_ref, file, file_size, start, end)
+        Self::open_range(path.as_ref(), start, Some(end))
     }
 
-    fn open_range(
-        path: &Path,
-        mut file: File,
-        file_size: u64,
-        start: u64,
-        end: u64,
-    ) -> io::Result<Self> {
+    /// `end = None` は file の末尾まで。
+    fn open_range(path: &Path, start: u64, end: Option<u64>) -> io::Result<Self> {
+        let table = if crate::zstd_psv::is_zstd_path(path) {
+            Some(Arc::new(crate::zstd_psv::SeekTable::open(path)?))
+        } else {
+            None
+        };
+        let file_size = match &table {
+            Some(table) => table.psv_bytes(),
+            None => std::fs::metadata(path)?.len(),
+        };
+        let end = end.unwrap_or(file_size);
         if is_hcpe_path(path) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -791,11 +1296,22 @@ impl PsvFileLoader {
                 path.display()
             )));
         }
-        if start > 0 {
-            file.seek(SeekFrom::Start(start))?;
-        }
+        let bytes = if let Some(table) = table {
+            PsvBytes::Zstd(crate::zstd_psv::ZstdPsvReader::with_table(
+                path,
+                table,
+                start / PSV_RECORD_BYTES,
+                end / PSV_RECORD_BYTES,
+            )?)
+        } else {
+            let mut file = File::open(path)?;
+            if start > 0 {
+                file.seek(SeekFrom::Start(start))?;
+            }
+            PsvBytes::Plain(file.take(end - start))
+        };
         Ok(Self {
-            reader: BufReader::with_capacity(1024 * 1024, file.take(end - start)),
+            reader: BufReader::with_capacity(1024 * 1024, bytes),
             eof: false,
             path: path.to_path_buf(),
             remaining_bytes: end - start,
@@ -810,6 +1326,7 @@ impl PsvFileLoader {
     /// 1 PSV record を読む。EOF なら `Ok(None)`、partial read は
     /// `UnexpectedEof` で panic 相当の io::Error を返す。range 末尾
     /// (`remaining_bytes < PSV_RECORD_BYTES`) も EOF 扱い (`Ok(None)`)。
+    #[inline(always)]
     pub fn next_psv(&mut self) -> io::Result<Option<PackedSfenValue>> {
         if self.eof || self.remaining_bytes < PSV_RECORD_BYTES {
             self.eof = true;
@@ -948,6 +1465,456 @@ impl PrefetchedLoader {
 /// これに達したら無限ループせず error を返す。
 pub const MAX_BARREN_PASSES: u32 = 5;
 
+#[derive(Default)]
+struct SamplingCounts {
+    read: AtomicU64,
+    kept: AtomicU64,
+    decided_kept: AtomicU64,
+    decided_skipped: AtomicU64,
+    wld_kept: AtomicU64,
+    wld_skipped: AtomicU64,
+    skipped_in_check: AtomicU64,
+    skipped_by_mask: AtomicU64,
+}
+
+#[derive(Clone, Copy)]
+struct IdentifiedRecord {
+    record: TeacherRecord,
+    teacher: u16,
+    tree_sample: bool,
+    epoch: u64,
+    record_index: u64,
+}
+
+impl std::ops::Deref for IdentifiedRecord {
+    type Target = TeacherRecord;
+    fn deref(&self) -> &Self::Target {
+        &self.record
+    }
+}
+
+#[derive(Default)]
+struct EpochSampling {
+    pending: u64,
+    kept: u64,
+    closed: bool,
+    full_pass: bool,
+}
+
+#[derive(Default)]
+struct BucketProgress {
+    epochs: BTreeMap<u64, EpochSampling>,
+    barren: u32,
+    failed: bool,
+}
+
+impl BucketProgress {
+    fn check(&mut self) -> io::Result<()> {
+        // 完了順は worker に依存するため、全候補の判定が済んだ epoch を順に確定する。
+        while self
+            .epochs
+            .first_key_value()
+            .is_some_and(|(_, e)| e.closed && e.pending == 0)
+        {
+            let (_, epoch) = self.epochs.pop_first().unwrap();
+            self.barren = if epoch.full_pass && epoch.kept == 0 {
+                self.barren + 1
+            } else {
+                0
+            };
+            if self.barren >= MAX_BARREN_PASSES {
+                self.failed = true;
+                break;
+            }
+        }
+        if self.failed {
+            Err(io::Error::other(format!(
+                "training filters yielded no usable positions over {MAX_BARREN_PASSES} full passes"
+            )))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct BucketSampling {
+    keep_bucket: Option<Arc<crate::sampling::KeepBucketEvaluator>>,
+    rate_bounds: (f64, f64),
+    sampling: crate::sampling::Sampling,
+    counts: Arc<SamplingCounts>,
+    buckets: Vec<SamplingCounts>,
+    progress: Mutex<BucketProgress>,
+    #[cfg(test)]
+    accepted: Mutex<Vec<(u64, u64)>>,
+}
+
+impl BucketSampling {
+    fn finish_candidate(
+        samplings: &[Option<Arc<Self>>],
+        record: &SourcedRecord,
+        bucket: u8,
+    ) -> io::Result<bool> {
+        let bucket = usize::from(bucket);
+        if let Some(sampling) = &samplings[record.source()] {
+            return sampling.finish(&record.record, bucket);
+        }
+        // The bucket log aggregates all teachers, including those without bucket filters.
+        if let Some(main) = &samplings[0] {
+            let counts = &main.buckets[bucket];
+            counts.read.fetch_add(1, Ordering::Relaxed);
+            counts.kept.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(true)
+    }
+
+    fn sample_independent_and_decode(
+        samplings: &[Option<Arc<Self>>],
+        record: &SourcedRecord,
+        decode: impl Fn() -> io::Result<ShogiBoard>,
+    ) -> io::Result<Option<ShogiBoard>> {
+        let Some(sampling) = &samplings[record.source()] else {
+            return decode().map(Some);
+        };
+        // HCPE decoding validates the record even when bucket sampling rejects it.
+        let mut board = if matches!(record.record.record, TeacherRecord::Hcpe(_)) {
+            Some(decode()?)
+        } else {
+            None
+        };
+        let (kept, bucket) = sampling.independent_decision(&record.record, |definition| {
+            if board.is_none() {
+                board = Some(decode()?);
+            }
+            Ok(definition.bucket(board.as_ref().unwrap()))
+        })?;
+        if !sampling.finish_decision(&record.record, kept, bucket)? {
+            return Ok(None);
+        }
+        board.map_or_else(decode, Ok).map(Some)
+    }
+
+    fn register(&self, epoch: u64) {
+        self.progress
+            .lock()
+            .expect("sampling mutex poisoned")
+            .epochs
+            .entry(epoch)
+            .or_default()
+            .pending += 1;
+    }
+    fn close(&self, epoch: u64, full_pass: bool) -> io::Result<()> {
+        let mut progress = self.progress.lock().expect("sampling mutex poisoned");
+        let entry = progress.epochs.entry(epoch).or_default();
+        entry.closed = true;
+        entry.full_pass = full_pass;
+        progress.check()
+    }
+    fn independent_decision(
+        &self,
+        record: &IdentifiedRecord,
+        independent_bucket: impl FnOnce(&crate::sampling::KeepBucketEvaluator) -> io::Result<u8>,
+    ) -> io::Result<(bool, Option<usize>)> {
+        let rates = self.sampling.bucket_keep_rates.as_ref().unwrap();
+        let probability = record.record.sampling_probability(&self.sampling);
+        let teacher = u64::from(record.teacher);
+        let definition = self.keep_bucket.as_ref().expect("independent keep bucket");
+        if !self.sampling.monitor_keep_buckets {
+            let (min_rate, max_rate) = self.rate_bounds;
+            if record.tree_sample || probability * min_rate >= 1.0 {
+                return Ok((true, None));
+            }
+            // The stateless draw is the same one used by the reader.
+            let draw = self
+                .sampling
+                .draw(teacher, record.epoch, record.record_index);
+            if draw < probability * min_rate {
+                return Ok((true, None));
+            }
+            if draw >= probability * max_rate {
+                return Ok((false, None));
+            }
+            let bucket = usize::from(independent_bucket(definition)?);
+            return Ok((draw < probability * rates[bucket], None));
+        }
+
+        let bucket = usize::from(independent_bucket(definition)?);
+        let kept = record.tree_sample
+            || self.sampling.accepts(
+                teacher,
+                record.epoch,
+                record.record_index,
+                probability * rates[bucket],
+            );
+        Ok((kept, Some(bucket)))
+    }
+
+    fn finish(&self, record: &IdentifiedRecord, bucket: usize) -> io::Result<bool> {
+        // Reuse the reader's draw for the combined probability.
+        let kept = record.tree_sample
+            || self.sampling.accepts(
+                u64::from(record.teacher),
+                record.epoch,
+                record.record_index,
+                record.record.sampling_probability(&self.sampling)
+                    * self.sampling.bucket_keep_rates.as_ref().unwrap()[bucket],
+            );
+        self.finish_decision(record, kept, Some(bucket))
+    }
+
+    fn finish_decision(
+        &self,
+        record: &IdentifiedRecord,
+        kept: bool,
+        bucket: Option<usize>,
+    ) -> io::Result<bool> {
+        if let Some(bucket) = bucket {
+            self.buckets[bucket].read.fetch_add(1, Ordering::Relaxed);
+            if kept {
+                self.buckets[bucket].kept.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if kept {
+            #[cfg(test)]
+            self.accepted
+                .lock()
+                .unwrap()
+                .push((record.epoch, record.record_index));
+            self.counts.kept.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut progress = self.progress.lock().expect("sampling mutex poisoned");
+        let epoch = progress
+            .epochs
+            .get_mut(&record.epoch)
+            .expect("registered epoch");
+        epoch.pending -= 1;
+        epoch.kept += u64::from(kept);
+        progress.check()?;
+        Ok(kept)
+    }
+}
+
+/// Next input position in one concatenated teacher stream. A shuffled window is
+/// reconstructed from its first physical record before skipping `window_offset` outputs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TeacherPosition {
+    pub epoch: u64,
+    pub next_record: u64,
+    pub window_index: Option<u64>,
+    pub window_offset: usize,
+    pub mixes: Vec<TeacherPosition>,
+    pub ordinal: u64,
+    /// Accepted positions already delivered from the raw chunk starting at this cursor.
+    pub bucket_skip: usize,
+}
+
+type CheckedRecords = std::collections::VecDeque<(TeacherRecord, io::Result<bool>)>;
+
+fn check_input_cancelled(stop: Option<&AtomicBool>) -> io::Result<()> {
+    if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "teacher input cancelled",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn check_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+struct CheckJob {
+    records: CheckedRecords,
+    results: mpsc::Sender<CheckedRecords>,
+}
+
+struct CheckWorker {
+    input: Option<mpsc::Sender<CheckJob>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl CheckWorker {
+    fn stopped_error(&mut self) -> io::Error {
+        self.input.take();
+        let message = match self.handle.take().map(|handle| handle.join()) {
+            Some(Err(payload)) => {
+                format!("check worker panicked: {}", check_panic_message(payload))
+            }
+            _ => "check worker stopped".to_owned(),
+        };
+        io::Error::other(message)
+    }
+}
+
+struct CheckPool {
+    workers: Vec<CheckWorker>,
+    next_worker: usize,
+    stop: Arc<AtomicBool>,
+    failure: Option<(io::ErrorKind, String)>,
+}
+
+impl Drop for CheckPool {
+    fn drop(&mut self) {
+        for worker in &mut self.workers {
+            worker.input.take();
+        }
+        for worker in &mut self.workers {
+            if let Some(handle) = worker.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl CheckPool {
+    fn new(threads: usize, stop: Arc<AtomicBool>) -> io::Result<Self> {
+        Self::with_checker(threads, stop, |record| {
+            record
+                .decode()
+                .map(|board| shogi_features::threat::is_in_check(&board))
+        })
+    }
+
+    fn with_checker(
+        threads: usize,
+        stop: Arc<AtomicBool>,
+        checker: impl Fn(&TeacherRecord) -> io::Result<bool>
+        + Send
+        + Sync
+        + std::panic::RefUnwindSafe
+        + 'static,
+    ) -> io::Result<Self> {
+        let checker = Arc::new(checker);
+        let mut pool = Self {
+            workers: Vec::new(),
+            next_worker: 0,
+            stop,
+            failure: None,
+        };
+        for _ in 0..threads.max(1) {
+            let (input, jobs) = mpsc::channel::<CheckJob>();
+            let stop = Arc::clone(&pool.stop);
+            let checker = Arc::clone(&checker);
+            let handle = thread::Builder::new()
+                .name("teacher-check".into())
+                .spawn(move || {
+                    while let Ok(CheckJob {
+                        mut records,
+                        results,
+                    }) = jobs.recv()
+                    {
+                        for (record, checked) in &mut records {
+                            if stop.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let result = std::panic::catch_unwind(|| checker(record))
+                                .unwrap_or_else(|payload| {
+                                    Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        format!(
+                                            "check worker panicked: {}",
+                                            check_panic_message(payload)
+                                        ),
+                                    ))
+                                });
+                            *checked = result;
+                        }
+                        // A seek can discard pending blocks while other teachers still use the pool.
+                        let _ = results.send(records);
+                    }
+                })?;
+            pool.workers.push(CheckWorker {
+                input: Some(input),
+                handle: Some(handle),
+            });
+        }
+        Ok(pool)
+    }
+
+    fn read(&mut self, loader: &mut TeacherFileLoader) -> io::Result<CheckedRecords> {
+        if let Some((kind, message)) = &self.failure {
+            return Err(io::Error::new(*kind, message.clone()));
+        }
+        match self.read_inner(loader) {
+            Ok(records) => {
+                if records.is_empty()
+                    && let Some(error) = loader.check_read_error.take()
+                {
+                    return Err(error);
+                }
+                Ok(records)
+            }
+            Err(error) => {
+                self.failure = Some((error.kind(), error.to_string()));
+                Err(error)
+            }
+        }
+    }
+
+    fn read_inner(&mut self, loader: &mut TeacherFileLoader) -> io::Result<CheckedRecords> {
+        check_input_cancelled(Some(&self.stop))?;
+        // Limit each teacher to workers.len() blocks including the one being consumed.
+        while loader.pending_checks.len() < self.workers.len() && loader.check_read_error.is_none()
+        {
+            let mut records = std::mem::take(&mut loader.checked_records);
+            records.reserve(1024);
+            for _ in 0..1024 {
+                match loader.next_record_cancellable(Some(&self.stop)) {
+                    Ok(Some(record)) => records.push_back((record, Ok(false))),
+                    Ok(None) => break,
+                    Err(error) => {
+                        loader.check_read_error = Some(error);
+                        break;
+                    }
+                }
+            }
+            check_input_cancelled(Some(&self.stop))?;
+            if records.is_empty() {
+                break;
+            }
+            let index = self.next_worker;
+            self.next_worker = (index + 1) % self.workers.len();
+            let worker = &mut self.workers[index];
+            let (results, output) = mpsc::channel();
+            if worker
+                .input
+                .as_ref()
+                .expect("live check worker")
+                .send(CheckJob { records, results })
+                .is_err()
+            {
+                check_input_cancelled(Some(&self.stop))?;
+                return Err(worker.stopped_error());
+            }
+            loader.pending_checks.push_back((index, output));
+        }
+        let Some((index, output)) = loader.pending_checks.pop_front() else {
+            return Ok(CheckedRecords::new());
+        };
+        loop {
+            check_input_cancelled(Some(&self.stop))?;
+            match output.recv_timeout(Duration::from_millis(10)) {
+                Ok(records) => {
+                    check_input_cancelled(Some(&self.stop))?;
+                    return Ok(records);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    check_input_cancelled(Some(&self.stop))?;
+                    return Err(self.workers[index].stopped_error());
+                }
+            }
+        }
+    }
+}
+
 /// 教師 file (PSV / HCPE) を逐次読み、EOF で同 file を開き直して次 epoch とする stream
 /// reader。`--score-drop-abs` の近似 skip (`|score| >= t` を捨てる) と空 file の
 /// 無限ループ防止 (`MAX_BARREN_PASSES`) を内包する。bucket 計算は **行わない**
@@ -956,8 +1923,13 @@ pub const MAX_BARREN_PASSES: u32 = 5;
 ///
 /// `next()` は常に「使える record」を返すか barren-error を返す (epoch は無限に
 /// wrap するので「終わり」は無い)。
+/// keep-rate / ply の間引きは王手判定結果の適用前に行い、bucket 判定用の識別情報は
+/// shuffle を通して worker へ渡す。bucket の採否は返却後に worker が判定し、
+/// bucket による全 drop も worker の完了時に検出する。
 struct PsvEpochReader {
+    check_pool: Option<Arc<Mutex<CheckPool>>>,
     path: PathBuf,
+    paths: Vec<PathBuf>,
     record_bytes: u64,
     /// 1 epoch の byte range `[start_offset, end_offset)`。wrap 時に
     /// `TeacherFileLoader::new_range(path, start, end)` で再 open する。`new()`
@@ -966,12 +1938,20 @@ struct PsvEpochReader {
     end_offset: u64,
     loader: TeacherFileLoader,
     score_override: Option<ScoreOverrideReader>,
+    skip_mask: Option<BitmapReader>,
     dual_label_psv: Option<DualLabelMode>,
+    tree_sample_eval_only: bool,
     record_index: u64,
+    epoch: u64,
+    teacher: u16,
+    sampling: crate::sampling::Sampling,
+    bucket_sampling: Option<Arc<BucketSampling>>,
+    sampling_counts: Arc<SamplingCounts>,
     score_drop_abs: Option<i32>,
     score_clamp_abs: Option<i16>,
     /// 直近の reopen 以降に実際に返した (= drop されなかった) position 数。
     pushed_this_epoch: u64,
+    partial_epoch: bool,
     /// 1 epoch 丸ごと 0 push だった連続回数。
     barren_passes: u32,
     stop: Arc<AtomicBool>,
@@ -988,23 +1968,23 @@ impl PsvEpochReader {
     /// wrap 時の再 open も同 range で行う。範囲・alignment 検証はここでは行わず、
     /// `TeacherFileLoader::new_range` 内で検証する。dual-label は PSV の予約 field を
     /// 使うため HCPE とは組み合わせられない。
-    fn new_range(
-        path: &Path,
+    fn new_range<'a>(
+        paths: &[impl AsRef<Path>],
         start_offset: u64,
         end_offset: u64,
         score_drop_abs: Option<i32>,
         score_clamp_abs: Option<i16>,
-        score_source: Option<ScoreSource<&Path>>,
+        options: impl Into<LabelOptions<'a>>,
     ) -> io::Result<Self> {
-        let format = TeacherFormat::for_path(path)?;
-        if format == TeacherFormat::Hcpe && matches!(score_source, Some(ScoreSource::DualLabel(_)))
-        {
-            return Err(dual_label_requires_psv(path));
-        }
-        let loader = TeacherFileLoader::new_range(path, start_offset, end_offset)?;
+        let path = teacher_data_label(paths);
+        let format = teacher_format(paths)?;
+        let options = options.into();
+        options.validate_format(format, &path)?;
+        let score_source = options.score_source;
+        let loader = TeacherFileLoader::new_range(paths, start_offset, end_offset)?;
         let (score_override, dual_label_psv) = match score_source {
             Some(ScoreSource::Sidecar { scores, mask }) => (
-                Some(ScoreOverrideReader::new(path, scores, mask, start_offset)?),
+                Some(ScoreOverrideReader::new(paths, scores, mask, start_offset)?),
                 None,
             ),
             Some(ScoreSource::DualLabel(mode)) => (None, Some(mode)),
@@ -1012,17 +1992,30 @@ impl PsvEpochReader {
         };
         let record_bytes = format.record_bytes();
         Ok(Self {
-            path: path.to_path_buf(),
+            check_pool: None,
+            path,
+            paths: paths
+                .iter()
+                .map(|path| path.as_ref().to_path_buf())
+                .collect(),
             record_bytes,
             start_offset,
             end_offset,
             loader,
             score_override,
+            skip_mask: None,
             dual_label_psv,
+            tree_sample_eval_only: options.tree_sample_eval_only,
             record_index: start_offset / record_bytes,
+            epoch: 0,
+            teacher: 0,
+            sampling: Default::default(),
+            bucket_sampling: None,
+            sampling_counts: Arc::new(SamplingCounts::default()),
             score_drop_abs,
             score_clamp_abs,
             pushed_this_epoch: 0,
+            partial_epoch: false,
             barren_passes: 0,
             stop: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -1032,30 +2025,145 @@ impl PsvEpochReader {
         })
     }
 
+    fn set_skip_mask(&mut self, path: &Path) -> io::Result<()> {
+        self.skip_mask = Some(BitmapReader::new(
+            path,
+            "skip mask",
+            &teacher_data_label(&self.paths),
+            teacher_data_bytes(&self.paths)? / self.record_bytes,
+            self.record_index,
+        )?);
+        Ok(())
+    }
+
+    fn seek_sidecars(&mut self) -> io::Result<()> {
+        if let Some(scores) = &mut self.score_override {
+            scores.seek_to(self.record_index)?;
+        }
+        if let Some(mask) = &mut self.skip_mask {
+            mask.seek_to(self.record_index)?;
+        }
+        Ok(())
+    }
+
+    fn restore(&mut self, position: &TeacherPosition) -> io::Result<()> {
+        let offset = position
+            .next_record
+            .checked_mul(self.record_bytes)
+            .filter(|offset| *offset >= self.start_offset && *offset <= self.end_offset)
+            .ok_or_else(|| io::Error::other("loader position exceeds training range"))?;
+        self.loader = TeacherFileLoader::new_range(&self.paths, offset, self.end_offset)?;
+        self.record_index = position.next_record;
+        self.epoch = position.epoch;
+        // A resumed suffix can be empty even when the full pass contained survivors.
+        self.partial_epoch = (self.sampling.wld_skip.is_some()
+            || self.sampling.decided_enabled()
+            || self.skip_mask.is_some())
+            && offset > self.start_offset;
+        self.seek_sidecars()
+    }
+
+    fn configure_sampling(
+        &mut self,
+        sampling: crate::sampling::Sampling,
+        keep_bucket: Option<Arc<crate::sampling::KeepBucketEvaluator>>,
+    ) {
+        self.bucket_sampling = sampling.bucket_keep_rates.as_ref().map(|rates| {
+            Arc::new(BucketSampling {
+                rate_bounds: rates
+                    .iter()
+                    .copied()
+                    .fold((1.0_f64, 0.0_f64), |(lo, hi), rate| {
+                        (lo.min(rate), hi.max(rate))
+                    }),
+                buckets: if keep_bucket.is_none() || sampling.monitor_keep_buckets {
+                    (0..rates.len())
+                        .map(|_| SamplingCounts::default())
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+                keep_bucket,
+                sampling: sampling.clone(),
+                counts: Arc::clone(&self.sampling_counts),
+                progress: Mutex::new(BucketProgress::default()),
+                #[cfg(test)]
+                accepted: Mutex::new(Vec::new()),
+            })
+        });
+        self.sampling = sampling;
+    }
+
     /// 現在の epoch にある次の使える record を返す。physical EOF では reader を次
     /// epoch の先頭へ戻して `None` を返す。これにより window shuffle 側は epoch
     /// 境界を跨がず、末尾の partial window も独立して shuffle できる。
-    fn next_in_epoch(&mut self) -> io::Result<Option<TeacherRecord>> {
+    fn next_in_epoch(&mut self) -> io::Result<Option<IdentifiedRecord>> {
         loop {
             self.check_cancelled()?;
-            match self.loader.next_record()? {
+            let (next, in_check) = if let Some(pool) = &self.check_pool {
+                if self.loader.checked_records.is_empty() {
+                    self.loader.checked_records = pool
+                        .lock()
+                        .expect("check pool mutex poisoned")
+                        .read(&mut self.loader)?;
+                }
+                match self.loader.checked_records.pop_front() {
+                    Some((record, checked)) => (Some(record), Some(checked)),
+                    None => (None, None),
+                }
+            } else {
+                (self.loader.next_record()?, None)
+            };
+            match next {
                 Some(mut record) => {
                     let record_index = self.record_index;
                     self.record_index += 1;
+                    let skip_by_mask = match &mut self.skip_mask {
+                        Some(mask) => mask.bit(record_index)?,
+                        None => false,
+                    };
+                    self.sampling_counts.read.fetch_add(1, Ordering::Relaxed);
                     #[cfg(test)]
                     if let Some(after_record) = &mut self.after_record {
                         after_record();
                     }
+                    // Check workers decode every read-ahead record, so a decode failure must
+                    // surface even when the filters below would drop the record.
+                    let in_check = in_check
+                        .map(|result| {
+                            result.map_err(|error| self.record_error(error, record_index))
+                        })
+                        .transpose()?;
                     // Sidecar indices are based on the complete data file. Applying the
                     // replacement before filtering matches a materialized variant.
                     if let Some(score_override) = &mut self.score_override {
                         score_override.apply(&mut record)?;
                     }
+                    let tree_sample = if let TeacherRecord::Psv(psv) = &mut record {
+                        LabelOptions {
+                            score_source: None,
+                            tree_sample_eval_only: self.tree_sample_eval_only,
+                        }
+                        .apply_tree_sample(
+                            psv,
+                            record_index,
+                            &self.path,
+                            false,
+                        )?
+                    } else {
+                        false
+                    };
                     if let Some(mode) = self.dual_label_psv {
                         let TeacherRecord::Psv(psv) = &mut record else {
                             return Err(dual_label_requires_psv(&self.path));
                         };
-                        mode.apply(psv, record_index, &self.path)?;
+                        // Mixed dual-label teachers reject bit 1 even under --tree-sample-eval-only, which applies to all teachers.
+                        mode.apply_with_tree_samples(
+                            psv,
+                            record_index,
+                            &self.path,
+                            self.tree_sample_eval_only && self.teacher == 0,
+                        )?;
                     }
                     // `--score-drop-abs t` 指定時: `|score| >= t` を skip。
                     // i64 cast で `i16::MIN` の abs overflow を避ける。
@@ -1063,6 +2171,33 @@ impl PsvEpochReader {
                         && i64::from(record.score()).abs() >= i64::from(t)
                     {
                         continue;
+                    }
+                    if let Some(probability) = self
+                        .sampling
+                        .decided_probability(record.score(), tree_sample)
+                    {
+                        if matches!(record, TeacherRecord::Psv(psv) if self.sampling.min_ply.is_some_and(|min| psv.game_ply() <= min))
+                            || !self.sampling.accepts(
+                                u64::from(self.teacher),
+                                self.epoch,
+                                record_index,
+                                self.sampling.keep_rate,
+                            )
+                        {
+                            continue;
+                        }
+                        if !self
+                            .sampling
+                            .accepts_decided(self.epoch, record_index, probability)
+                        {
+                            self.sampling_counts
+                                .decided_skipped
+                                .fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        self.sampling_counts
+                            .decided_kept
+                            .fetch_add(1, Ordering::Relaxed);
                     }
                     // `--score-clamp-abs c` 指定時: 生き残った position の score を
                     // `[-c, c]` に飽和させる。drop 判定の後に適用する (先に clamp
@@ -1072,8 +2207,70 @@ impl PsvEpochReader {
                     if let Some(c) = self.score_clamp_abs {
                         record.set_score(record.score().clamp(-c, c));
                     }
+                    let probability = if tree_sample {
+                        self.sampling.tree_sample_accept
+                    } else {
+                        record.sampling_probability(&self.sampling)
+                    };
+                    if !self.sampling.accepts(
+                        u64::from(self.teacher),
+                        self.epoch,
+                        record_index,
+                        probability,
+                    ) {
+                        continue;
+                    }
+                    if let Some(wld_skip) = self.sampling.wld_skip
+                        && let TeacherRecord::Psv(psv) = &record
+                        && let Some(probability) = wld_skip.keep_probability(
+                            psv.score(),
+                            psv.game_result(),
+                            psv.as_bytes()[39] & TREE_SAMPLE_PADDING_BIT != 0,
+                        )
+                    {
+                        if !self
+                            .sampling
+                            .accepts_wld(self.epoch, record_index, probability)
+                        {
+                            self.sampling_counts
+                                .wld_skipped
+                                .fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        self.sampling_counts
+                            .wld_kept
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    if skip_by_mask {
+                        self.sampling_counts
+                            .skipped_by_mask
+                            .fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    if self.sampling.skip_in_check
+                        && match in_check {
+                            Some(result) => result,
+                            None => shogi_features::threat::is_in_check(&record.decode()?),
+                        }
+                    {
+                        self.sampling_counts
+                            .skipped_in_check
+                            .fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    if let Some(sampling) = &self.bucket_sampling {
+                        sampling.register(self.epoch);
+                    } else {
+                        self.sampling_counts.kept.fetch_add(1, Ordering::Relaxed);
+                    }
                     self.pushed_this_epoch += 1;
-                    return Ok(Some(record));
+                    return Ok(Some(IdentifiedRecord {
+                        record,
+                        teacher: self.teacher,
+                        tree_sample,
+                        epoch: self.epoch,
+                        record_index,
+                    }));
                 }
                 None => {
                     #[cfg(test)]
@@ -1081,13 +2278,17 @@ impl PsvEpochReader {
                         after_eof();
                     }
                     self.check_cancelled()?;
-                    if self.pushed_this_epoch == 0 {
+                    let full_pass = !self.partial_epoch;
+                    if let Some(sampling) = &self.bucket_sampling {
+                        sampling.close(self.epoch, full_pass)?;
+                    }
+                    if full_pass && self.pushed_this_epoch == 0 {
                         self.barren_passes += 1;
                         if self.barren_passes >= MAX_BARREN_PASSES {
                             return Err(io::Error::other(format!(
                                 "data file {} range [{}, {}) yielded no usable positions over {} \
                                  full passes (empty range, or all positions filtered out by \
-                                 score-drop-abs)",
+                                 training filters)",
                                 self.path.display(),
                                 self.start_offset,
                                 self.end_offset,
@@ -1098,19 +2299,40 @@ impl PsvEpochReader {
                         self.barren_passes = 0;
                     }
                     self.pushed_this_epoch = 0;
+                    self.partial_epoch = false;
                     self.loader = TeacherFileLoader::new_range(
-                        &self.path,
+                        &self.paths,
                         self.start_offset,
                         self.end_offset,
                     )?;
+                    self.epoch = self.epoch.wrapping_add(1);
                     self.record_index = self.start_offset / self.record_bytes;
-                    if let Some(score_override) = &mut self.score_override {
-                        score_override.seek_to(self.record_index)?;
-                    }
+                    self.seek_sidecars()?;
                     return Ok(None);
                 }
             }
         }
+    }
+
+    fn record_error(&self, error: io::Error, mut index: u64) -> io::Error {
+        for path in &self.paths {
+            if let Ok(bytes) = teacher_file_bytes(path) {
+                let records = bytes / self.record_bytes;
+                if index < records {
+                    return io::Error::new(
+                        error.kind(),
+                        format!(
+                            "{}: record {} (line {}): {error}",
+                            path.display(),
+                            index,
+                            index + 1
+                        ),
+                    );
+                }
+                index -= records;
+            }
+        }
+        io::Error::new(error.kind(), format!("{}: {error}", self.path.display()))
     }
 
     fn check_cancelled(&self) -> io::Result<()> {
@@ -1125,7 +2347,7 @@ impl PsvEpochReader {
 
     /// 次の使える record を返す。EOF なら file を開き直す (= 次 epoch)。空 file /
     /// 全 drop で `MAX_BARREN_PASSES` 周しても 0 件なら `io::Error` を返す。
-    fn next(&mut self) -> io::Result<TeacherRecord> {
+    fn next(&mut self) -> io::Result<IdentifiedRecord> {
         loop {
             if let Some(record) = self.next_in_epoch()? {
                 return Ok(record);
@@ -1156,20 +2378,18 @@ pub(crate) fn shuffle_window_records(
     let bytes = buffer_mib
         .checked_mul(MIB_BYTES)
         .ok_or_else(|| io::Error::other("teacher shuffle buffer size overflow"))?;
-    // 窓の局面数は入力形式によらず 40 bytes 単位で数える (HCPE でも同じ MiB 指定が
-    // 同じ局面数になり、PSV では従来の shuffle 順を保つ)。
-    let records = bytes / PSV_RECORD_BYTES as usize;
+    let records = bytes / std::mem::size_of::<SourcedRecord>();
     let aligned = records / batch_size * batch_size;
     if aligned == 0 {
         return Err(io::Error::other(format!(
             "teacher shuffle buffer ({buffer_mib} MiB) is smaller than one raw batch ({} bytes)",
-            batch_size * PSV_RECORD_BYTES as usize
+            batch_size * std::mem::size_of::<SourcedRecord>()
         )));
     }
     Ok(Some(aligned))
 }
 
-/// Small deterministic PRNG used only for Fisher-Yates indices. Keeping this local avoids
+/// Small deterministic PRNG used for Fisher-Yates indices and teacher selection. Keeping this local avoids
 /// coupling training-data order to the version or algorithm of an external RNG crate.
 struct SplitMix64(u64);
 
@@ -1193,36 +2413,241 @@ fn shuffle_window<T>(values: &mut [T], seed: u64, epoch: u64, window: u64) {
     }
 }
 
-struct PsvWindow {
-    records: Vec<TeacherRecord>,
+trait EpochSource: Send + 'static {
+    type Record: Copy + Send;
+    fn next_in_epoch(&mut self) -> io::Result<Option<Self::Record>>;
+    fn position(&self) -> TeacherPosition;
+    fn shuffle_epoch(&self) -> u64 {
+        self.position().epoch
+    }
+    fn stop_flag(&self) -> Arc<AtomicBool>;
+    fn bucket_samplings(&self) -> Vec<Option<Arc<BucketSampling>>>;
+}
+
+impl EpochSource for PsvEpochReader {
+    fn position(&self) -> TeacherPosition {
+        TeacherPosition {
+            epoch: self.epoch,
+            next_record: self.record_index,
+            ..Default::default()
+        }
+    }
+    type Record = IdentifiedRecord;
+
+    fn next_in_epoch(&mut self) -> io::Result<Option<Self::Record>> {
+        PsvEpochReader::next_in_epoch(self)
+    }
+
+    fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop)
+    }
+
+    fn bucket_samplings(&self) -> Vec<Option<Arc<BucketSampling>>> {
+        vec![self.bucket_sampling.clone()]
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SourcedRecord {
+    record: IdentifiedRecord,
+}
+
+impl SourcedRecord {
+    fn source(&self) -> usize {
+        usize::from(self.record.teacher)
+    }
+}
+
+impl From<IdentifiedRecord> for SourcedRecord {
+    fn from(record: IdentifiedRecord) -> Self {
+        Self { record }
+    }
+}
+
+struct MixedTeacherReader {
+    sources: Vec<PsvEpochReader>,
+    cumulative_rates: Vec<f64>,
+    seed: u64,
+    /// Next position in the combined stream, independent of each teacher's physical cursor.
+    ordinal: u64,
+}
+
+impl MixedTeacherReader {
+    fn new(main: PsvEpochReader, mixes: &[MixSource], seed: u64) -> io::Result<Self> {
+        validate_mix_sources(mixes)?;
+        let format = teacher_format(&main.paths)?;
+        let mut sources = vec![main];
+        let mut cumulative_rates = Vec::with_capacity(mixes.len());
+        let mut total = 0.0;
+        for mix in mixes {
+            if TeacherFormat::for_path(&mix.path)? != format {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "mixed teacher {} must use the main teacher's {} format",
+                        mix.path.display(),
+                        format.name()
+                    ),
+                ));
+            }
+            let main = &sources[0];
+            let score_drop_abs = mix.score_drop_abs.or(main.score_drop_abs);
+            let score_clamp_abs = mix.score_clamp_abs.or(main.score_clamp_abs);
+            if mix.score_drop_abs.is_some() || mix.score_clamp_abs.is_some() {
+                validate_score_limits(score_drop_abs, score_clamp_abs).map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("mixed teacher {}: {error}", mix.path.display()),
+                    )
+                })?;
+            }
+            let mut reader = PsvEpochReader::new_range(
+                &[&mix.path],
+                0,
+                teacher_data_bytes(&[&mix.path])?,
+                score_drop_abs,
+                score_clamp_abs,
+                LabelOptions {
+                    score_source: mix.score_source(),
+                    tree_sample_eval_only: main.tree_sample_eval_only,
+                },
+            )?;
+            reader.check_pool = main.check_pool.clone();
+            reader.stop = Arc::clone(&main.stop);
+            reader.teacher = u16::try_from(sources.len())
+                .map_err(|_| io::Error::other("too many mixed teachers (maximum 65535)"))?;
+            let sampling = match mix.keep_rate {
+                Some(keep_rate) => crate::sampling::Sampling {
+                    skip_in_check: main.sampling.skip_in_check,
+                    keep_rate,
+                    skip_seed: main.sampling.skip_seed,
+                    tree_sample_accept: main.sampling.tree_sample_accept,
+                    log_enabled: main.sampling.log_enabled,
+                    ..Default::default()
+                },
+                None => crate::sampling::Sampling {
+                    decided_score: None,
+                    decided_accept: None,
+                    wld_skip: None,
+                    ..main.sampling.clone()
+                },
+            };
+            let keep_bucket = main
+                .bucket_sampling
+                .as_ref()
+                .and_then(|sampling| sampling.keep_bucket.clone());
+            reader.configure_sampling(sampling, keep_bucket);
+            sources.push(reader);
+            total += mix.rate;
+            cumulative_rates.push(total);
+        }
+        Ok(Self {
+            sources,
+            cumulative_rates,
+            seed,
+            ordinal: 0,
+        })
+    }
+
+    fn next(&mut self) -> io::Result<SourcedRecord> {
+        // A domain-separated counter hash makes selection reproducible without RNG state.
+        let hash = SplitMix64(
+            self.seed ^ 0x6d69_782d_7465_6163 ^ self.ordinal.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        )
+        .next();
+        let draw = (hash >> 11) as f64 * (1.0 / ((1u64 << 53) as f64));
+        let source = self
+            .cumulative_rates
+            .iter()
+            .position(|&rate| draw < rate)
+            .map_or(0, |i| i + 1);
+        let record = self.sources[source].next()?;
+        self.ordinal = self.ordinal.wrapping_add(1);
+        Ok(SourcedRecord { record })
+    }
+}
+
+impl EpochSource for MixedTeacherReader {
+    fn shuffle_epoch(&self) -> u64 {
+        0
+    }
+    fn position(&self) -> TeacherPosition {
+        TeacherPosition {
+            mixes: self.sources[1..]
+                .iter()
+                .map(EpochSource::position)
+                .collect(),
+            ordinal: self.ordinal,
+            ..self.sources[0].position()
+        }
+    }
+    type Record = SourcedRecord;
+
+    fn next_in_epoch(&mut self) -> io::Result<Option<Self::Record>> {
+        self.next().map(Some)
+    }
+
+    fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.sources[0].stop)
+    }
+
+    fn bucket_samplings(&self) -> Vec<Option<Arc<BucketSampling>>> {
+        self.sources
+            .iter()
+            .map(|s| s.bucket_sampling.clone())
+            .collect()
+    }
+}
+
+struct PsvWindow<R> {
+    position: TeacherPosition,
+    records: Vec<R>,
     next: usize,
 }
 
 /// Two-window producer/consumer reader. The producer fills the next window of raw teacher
 /// records while the decode workers consume the current one. `window_records` is per window, so
-/// resident capacity is approximately `2 * window_records * size_of::<TeacherRecord>()` bytes.
-struct WindowedPsvReader {
-    ready_rx: mpsc::Receiver<io::Result<PsvWindow>>,
-    empty_tx: Option<mpsc::Sender<Vec<TeacherRecord>>>,
-    current: Option<PsvWindow>,
+/// resident capacity is approximately `2 * window_records * size_of::<R>()` bytes.
+struct WindowedPsvReader<R = IdentifiedRecord> {
+    ready_rx: mpsc::Receiver<io::Result<PsvWindow<R>>>,
+    empty_tx: Option<mpsc::Sender<Vec<R>>>,
+    current: Option<PsvWindow<R>>,
+    replay_pending: bool,
     stop: Arc<AtomicBool>,
     producer: Option<thread::JoinHandle<()>>,
-    /// producer の失敗 message。err_slot は first-write-wins なので、後続 caller にも
-    /// 汎用 "stopped" でなく同じ詳細 message を返して race による握り潰しを防ぐ。
+    bucket_samplings: Vec<Option<Arc<BucketSampling>>>,
+    /// 後続 caller にも producer の詳細な失敗理由を返す。
     failure: Option<String>,
 }
 
-impl WindowedPsvReader {
-    fn spawn(mut source: PsvEpochReader, window_records: usize, shuffle: bool, seed: u64) -> Self {
+impl<R: Copy + Send + Into<SourcedRecord> + 'static> WindowedPsvReader<R> {
+    #[cfg(test)]
+    fn spawn(
+        source: impl EpochSource<Record = R>,
+        window_records: usize,
+        shuffle: bool,
+        seed: u64,
+    ) -> Self {
+        Self::spawn_at(source, window_records, shuffle, seed, 0)
+    }
+
+    fn spawn_at(
+        mut source: impl EpochSource<Record = R>,
+        window_records: usize,
+        shuffle: bool,
+        seed: u64,
+        first_window: u64,
+    ) -> Self {
         let (ready_tx, ready_rx) = mpsc::channel();
-        let (empty_tx, empty_rx) = mpsc::channel::<Vec<TeacherRecord>>();
-        let stop = Arc::clone(&source.stop);
+        let (empty_tx, empty_rx) = mpsc::channel::<Vec<R>>();
+        let bucket_samplings = source.bucket_samplings();
+        let stop = source.stop_flag();
         let producer_stop = Arc::clone(&stop);
         let producer = thread::spawn(move || {
             let mut allocated = 0usize;
             let mut spare = None;
-            let mut epoch = 0u64;
-            let mut window = 0u64;
+            let mut epoch = source.shuffle_epoch();
+            let mut window = first_window;
             loop {
                 if producer_stop.load(Ordering::Relaxed) {
                     break;
@@ -1253,6 +2678,11 @@ impl WindowedPsvReader {
                     }
                 };
                 records.clear();
+                let position = TeacherPosition {
+                    window_index: Some(window),
+                    window_offset: 0,
+                    ..source.position()
+                };
                 let mut reached_epoch_end = false;
                 while records.len() < window_records {
                     if producer_stop.load(Ordering::Relaxed) {
@@ -1283,7 +2713,14 @@ impl WindowedPsvReader {
                 if shuffle {
                     shuffle_window(&mut records, seed, epoch, window);
                 }
-                if ready_tx.send(Ok(PsvWindow { records, next: 0 })).is_err() {
+                if ready_tx
+                    .send(Ok(PsvWindow {
+                        position,
+                        records,
+                        next: 0,
+                    }))
+                    .is_err()
+                {
                     return;
                 }
                 window = window.wrapping_add(1);
@@ -1295,15 +2732,83 @@ impl WindowedPsvReader {
         });
         Self {
             ready_rx,
+            bucket_samplings,
             empty_tx: Some(empty_tx),
             current: None,
+            replay_pending: false,
             stop,
             producer: Some(producer),
             failure: None,
         }
     }
 
-    fn next(&mut self) -> io::Result<TeacherRecord> {
+    fn position(&self) -> TeacherPosition {
+        self.current
+            .as_ref()
+            .map(|w| TeacherPosition {
+                window_offset: w.next,
+                ..w.position.clone()
+            })
+            .unwrap_or_default()
+    }
+
+    fn restore_window(&mut self, position: &TeacherPosition) -> io::Result<()> {
+        let mut window = self
+            .ready_rx
+            .recv()
+            .map_err(|_| io::Error::other("teacher window producer stopped during resume"))??;
+        if window.position
+            != (TeacherPosition {
+                window_offset: 0,
+                bucket_skip: 0,
+                ..position.clone()
+            })
+            || position.window_offset > window.records.len()
+        {
+            return Err(io::Error::other("invalid teacher window position"));
+        }
+        window.next = position.window_offset;
+        self.current = Some(window);
+        self.replay_pending = true;
+        Ok(())
+    }
+
+    fn replay_sampling(
+        &mut self,
+        bucket_mode: BucketMode,
+        num_buckets: usize,
+        decode: impl Fn(&SourcedRecord) -> io::Result<ShogiBoard>,
+    ) -> io::Result<()> {
+        if !self.replay_pending {
+            return Ok(());
+        }
+        self.replay_pending = false;
+        let Some(main) = &self.bucket_samplings[0] else {
+            return Ok(());
+        };
+        let window = self.current.as_ref().expect("restored window");
+        // Regenerated prefix candidates must leave the epoch's pending count before new reads.
+        for record in &window.records[..window.next] {
+            let record: SourcedRecord = (*record).into();
+            if main.keep_bucket.is_some() {
+                BucketSampling::sample_independent_and_decode(
+                    &self.bucket_samplings,
+                    &record,
+                    || decode(&record),
+                )?;
+            } else {
+                let board = decode(&record)?;
+                BucketSampling::finish_candidate(
+                    &self.bucket_samplings,
+                    &record,
+                    bucket_mode.bucket_board(&board, num_buckets),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn next(&mut self) -> io::Result<R> {
         if let Some(msg) = &self.failure {
             return Err(io::Error::other(msg.clone()));
         }
@@ -1346,7 +2851,7 @@ impl WindowedPsvReader {
     }
 }
 
-impl Drop for WindowedPsvReader {
+impl<R> Drop for WindowedPsvReader<R> {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.empty_tx.take();
@@ -1359,13 +2864,65 @@ impl Drop for WindowedPsvReader {
 enum TrainingPsvReader {
     Direct(Box<PsvEpochReader>),
     Windowed(WindowedPsvReader),
+    Mixed(Box<MixedTeacherReader>),
+    MixedWindowed(WindowedPsvReader<SourcedRecord>, usize),
 }
 
 impl TrainingPsvReader {
-    fn next(&mut self) -> io::Result<TeacherRecord> {
+    fn replay_sampling(&mut self, bucket_mode: BucketMode, num_buckets: usize) -> io::Result<()> {
+        let decode = |record: &SourcedRecord| record.record.decode();
         match self {
-            Self::Direct(reader) => reader.next(),
-            Self::Windowed(reader) => reader.next(),
+            Self::Windowed(reader) => reader.replay_sampling(bucket_mode, num_buckets, decode),
+            Self::MixedWindowed(reader, _) => {
+                reader.replay_sampling(bucket_mode, num_buckets, decode)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn bucket_samplings(&self) -> Vec<Option<Arc<BucketSampling>>> {
+        match self {
+            Self::Direct(reader) => reader.bucket_samplings(),
+            Self::Windowed(reader) => reader.bucket_samplings.clone(),
+            Self::Mixed(reader) => reader.bucket_samplings(),
+            Self::MixedWindowed(reader, _) => reader.bucket_samplings.clone(),
+        }
+    }
+
+    fn next(&mut self) -> io::Result<SourcedRecord> {
+        match self {
+            Self::Direct(reader) => reader.next().map(|record| SourcedRecord { record }),
+            Self::Windowed(reader) => reader.next().map(|record| SourcedRecord { record }),
+            Self::Mixed(reader) => reader.next(),
+            Self::MixedWindowed(reader, _) => reader.next(),
+        }
+    }
+
+    fn teacher_count(&self) -> usize {
+        match self {
+            Self::Direct(_) | Self::Windowed(_) => 0,
+            Self::Mixed(reader) => reader.sources.len(),
+            Self::MixedWindowed(_, count) => *count,
+        }
+    }
+
+    fn position(&self) -> TeacherPosition {
+        match self {
+            Self::Direct(r) => TeacherPosition {
+                epoch: r.epoch,
+                next_record: r.record_index,
+                ..TeacherPosition::default()
+            },
+            Self::Mixed(r) => r.position(),
+            Self::MixedWindowed(r, _) => r.position(),
+            Self::Windowed(r) => r
+                .current
+                .as_ref()
+                .map(|w| TeacherPosition {
+                    window_offset: w.next,
+                    ..w.position.clone()
+                })
+                .unwrap_or_default(),
         }
     }
 
@@ -1374,6 +2931,8 @@ impl TrainingPsvReader {
         match self {
             Self::Direct(reader) => Arc::clone(&reader.stop),
             Self::Windowed(reader) => Arc::clone(&reader.stop),
+            Self::Mixed(reader) => reader.stop_flag(),
+            Self::MixedWindowed(reader, _) => Arc::clone(&reader.stop),
         }
     }
 }
@@ -1393,6 +2952,23 @@ fn prefetch_depth_for(num_workers: usize) -> usize {
 /// 回す。`buffers` は `reset()` 再利用、`buckets` は `clear()` 再利用。
 type BatchSlot = (Batch, Vec<i32>);
 
+struct DecodedChunk {
+    before: TeacherPosition,
+    after: TeacherPosition,
+    sources: Vec<usize>,
+    slot: BatchSlot,
+}
+
+struct BucketAssembly {
+    chunk: Option<DecodedChunk>,
+    offset: usize,
+    resume_skip: usize,
+    outputs: Mutex<Vec<BatchSlot>>,
+    batch_size: usize,
+    feature_set: FeatureSetSpec,
+    teacher_count: usize,
+}
+
 /// 共有 reader (`PsvEpochReader`) を `--threads` 本の worker で読み、各 worker が
 /// 「PSV パース + feature sparse 抽出 + position bucket 計算」を
 /// `decode()` **1 回** で済ませて main thread に `(Batch, buckets)` を渡す
@@ -1402,40 +2978,36 @@ type BatchSlot = (Batch, Vec<i32>);
 ///
 /// - **decode-once**: worker は `psv.decode()` した `ShogiBoard` を
 ///   `Batch::push_decoded` (feature 抽出) と [`BucketMode::bucket_board`] の両方に
-///   渡す。`pos.decode()` は 1 局面 1 回。
+///   渡す。王手除外が有効な場合は判定用 pool でも別途 decode する。
 /// - **並列パース**: worker は短い critical section (共有 reader を lock して
-///   `batch_size` 件の生 record を自前 scratch `Vec` に詰める; I/O は逐次・高速) の
+///   `batch_size` 件の生 record を自前 scratch `Vec` に詰める) の
 ///   外で decode + 特徴抽出を並列に行う。windowed reader では窓境界で lock 保持の
 ///   まま次窓完成を待ち得る (`Drop` は共通 stop flag で先に入力を止める)。`FeatureSetSpec` は
 ///   `Copy` の値型で、bucket mode も read-only なので thread 間共有できる。
-/// - **ring-buffer return path**: `Batch` / `buckets` の `Vec` は起動時に
-///   `prefetch_depth + num_workers + 1` 個確保した pool channel から借りて使い、
-///   main が消費後 [`BucketedPrefetchedLoader::recycle`] で pool に返す → worker
-///   が再借用して `reset()` / `clear()` で reuse。毎 batch の `Vec` 新規 alloc
-///   (~21MB) は発生しない。
-/// - **epoch 意味論**: 共有 reader が EOF で file を開き直す (= 次 epoch)、
-///   `score-drop-abs` skip、`MAX_BARREN_PASSES` ガードは [`PsvEpochReader`] が
-///   担う。ただし **1 epoch 内の position の順序は worker 数 ≥ 2 では非決定的**
-///   (各 worker が `batch_size` 件ずつ排他的に読むため batch 境界の切れ目が
-///   変わる)。training では問題ない (適用される lr/wdl は loop の `batch_idx` で
-///   決まりデータ内容に依らない) が、決定論的順序が要る場合は
-///   `num_workers = 1` を使うこと。
-/// - **error 伝搬**: worker が reader から `io::Error` (主に barren-exhaustion)
-///   を受けたら shared error slot に格納して exit。main の
-///   [`Self::next_batch`] は全 worker が exit して result channel が閉じたら
-///   error slot を見て伝搬する。
+/// - **buffer reuse**: worker の塊は `prefetch_depth + num_workers + 1` 個の
+///   pool から借り、消費後に返す。bucket 間引き時は組み立て用 batch を別の pool で
+///   再利用し、[`BucketedPrefetchedLoader::recycle`] は消費済み出力をそこへ返す。
+/// - **読み位置**: bucket 間引き時は生 record の塊を番号順に詰め直し、
+///   一部だけ使った塊の開始位置と既使用の採用局面数から再開する。
+/// - **error 伝搬**: reader・decode・特徴抽出の失敗は result channel で通知し、
+///   未着の batch 番号を待っている main もエラーで停止する。
 /// - **終了**: main が `BucketedPrefetchedLoader` を drop すると [`Drop`] impl が
 ///   まず result/pool 両 channel endpoint を落として全 worker を unblock させ、
 ///   その後 worker thread を join する (close-then-join、詳細は `Drop` の doc)。
 pub struct BucketedPrefetchedLoader {
-    /// 完成 batch (Batch + per-position bucket) を worker → main で渡す。
+    /// decode 済みの塊と再開位置を worker → main で渡す。
     /// `Drop` で `.take()` して先に落とすため `Option`。
-    result_rx: Option<mpsc::Receiver<BatchSlot>>,
-    /// 消費済み batch buffer を main → worker で返す (ring buffer)。
+    result_rx: Option<mpsc::Receiver<io::Result<(u64, DecodedChunk)>>>,
+    pending: BTreeMap<u64, DecodedChunk>,
+    assembly: Option<BucketAssembly>,
+    next_sequence: u64,
+    ordered: bool,
+    position: TeacherPosition,
+    sampling_counts: Vec<Arc<SamplingCounts>>,
+    bucket_samplings: Vec<Option<Arc<BucketSampling>>>,
+    /// 消費済みの塊の buffer を main → worker で返す。
     /// `Drop` で `.take()` して先に落とすため `Option`。
     pool_tx: Option<mpsc::SyncSender<BatchSlot>>,
-    /// worker が reader から受けた io::Error を main に伝えるための slot。
-    err_slot: Arc<Mutex<Option<io::Error>>>,
     /// `--monitor-active-features` 時のみ `Some`。全 worker が共有する実 active
     /// feature 数の histogram (長さ `feature_set.max_active() + 1`、bin `k` =
     /// 実 active 数がちょうど `k` だった position 数の累積)。worker は自身の
@@ -1449,6 +3021,26 @@ pub struct BucketedPrefetchedLoader {
     /// テスト用: Drop の stop 設定と scan の再開を channel で同期する。
     #[cfg(test)]
     after_stop: Option<Box<dyn FnMut() + Send>>,
+}
+
+/// Input and decode settings for a bucketed training loader.
+pub struct BucketedLoaderOptions<'a> {
+    pub sampling: crate::sampling::Sampling,
+    pub batch_size: usize,
+    pub score_drop_abs: Option<i32>,
+    pub score_clamp_abs: Option<i16>,
+    pub num_workers: usize,
+    pub bucket_mode: BucketMode,
+    pub feature_set: FeatureSetSpec,
+    pub compute_bucket: bool,
+    pub num_buckets: usize,
+    pub train_end_offset: u64,
+    pub monitor_active: bool,
+    pub labels: LabelOptions<'a>,
+    pub skip_mask: Option<&'a Path>,
+    pub teacher_shuffle_buffer_mib: usize,
+    pub teacher_shuffle: bool,
+    pub teacher_shuffle_seed: u64,
 }
 
 impl BucketedPrefetchedLoader {
@@ -1490,7 +3082,7 @@ impl BucketedPrefetchedLoader {
         monitor_active: bool,
     ) -> io::Result<Self> {
         Self::spawn_with_score_sources(
-            path,
+            &[path],
             batch_size,
             score_drop_abs,
             score_clamp_abs,
@@ -1505,13 +3097,14 @@ impl BucketedPrefetchedLoader {
             0,
             false,
             0,
+            Default::default(),
         )
     }
 
-    /// Spawns a loader with one explicit score source selection.
+    /// Spawns a loader with explicit score sources and stateless training sampling.
     #[allow(clippy::too_many_arguments)]
-    pub fn spawn_with_score_sources(
-        path: &Path,
+    pub fn spawn_with_score_sources<'a>(
+        paths: &[impl AsRef<Path>],
         batch_size: usize,
         score_drop_abs: Option<i32>,
         score_clamp_abs: Option<i16>,
@@ -1522,35 +3115,178 @@ impl BucketedPrefetchedLoader {
         num_buckets: usize,
         train_end_offset: u64,
         monitor_active: bool,
-        score_source: Option<ScoreSource<&Path>>,
+        options: impl Into<LabelOptions<'a>>,
         teacher_shuffle_buffer_mib: usize,
         teacher_shuffle: bool,
         teacher_shuffle_seed: u64,
+        sampling: crate::sampling::Sampling,
     ) -> io::Result<Self> {
+        Self::spawn_with_mixing(
+            paths,
+            BucketedLoaderOptions {
+                sampling,
+                batch_size,
+                score_drop_abs,
+                score_clamp_abs,
+                num_workers,
+                bucket_mode: bucket_mode.into(),
+                feature_set,
+                compute_bucket,
+                num_buckets,
+                train_end_offset,
+                monitor_active,
+                labels: options.into(),
+                skip_mask: None,
+                teacher_shuffle_buffer_mib,
+                teacher_shuffle,
+                teacher_shuffle_seed,
+            },
+            &[],
+            0,
+        )
+    }
+
+    /// Spawns a loader that mixes independent teachers before optional window shuffling.
+    pub fn spawn_with_mixing(
+        paths: &[impl AsRef<Path>],
+        options: BucketedLoaderOptions<'_>,
+        mixes: &[MixSource],
+        mix_seed: u64,
+    ) -> io::Result<Self> {
+        let mut loader = Self::spawn_mixed_resumable(paths, options, mixes, mix_seed, None)?;
+        loader.ordered = loader.assembly.is_some();
+        Ok(loader)
+    }
+
+    pub fn spawn_mixed_resumable(
+        paths: &[impl AsRef<Path>],
+        options: BucketedLoaderOptions<'_>,
+        mixes: &[MixSource],
+        mix_seed: u64,
+        resume: Option<&TeacherPosition>,
+    ) -> io::Result<Self> {
+        let keep_bucket = options
+            .sampling
+            .prepare_keep_bucket()?
+            .map(|prepared| prepared.evaluator);
+        Self::spawn_with_prepared_sampling(paths, options, mixes, mix_seed, resume, keep_bucket)
+    }
+
+    pub(crate) fn spawn_with_prepared_sampling(
+        paths: &[impl AsRef<Path>],
+        options: BucketedLoaderOptions<'_>,
+        mixes: &[MixSource],
+        mix_seed: u64,
+        resume: Option<&TeacherPosition>,
+        keep_bucket: Option<crate::sampling::KeepBucketEvaluator>,
+    ) -> io::Result<Self> {
+        let BucketedLoaderOptions {
+            sampling,
+            batch_size,
+            score_drop_abs,
+            score_clamp_abs,
+            num_workers,
+            bucket_mode,
+            feature_set,
+            compute_bucket,
+            num_buckets,
+            train_end_offset,
+            monitor_active,
+            labels,
+            skip_mask,
+            teacher_shuffle_buffer_mib,
+            teacher_shuffle,
+            teacher_shuffle_seed,
+        } = options;
         assert!(
             num_buckets >= 1,
             "BucketedPrefetchedLoader requires num_buckets >= 1"
         );
         assert!(batch_size >= 1, "batch_size must be >= 1");
-        let bucket_mode = bucket_mode.into();
-        let source = PsvEpochReader::new_range(
-            path,
+        sampling.validate(
+            teacher_format(paths)? == TeacherFormat::Psv,
+            compute_bucket,
+            num_buckets,
+        )?;
+        let mut source = PsvEpochReader::new_range(
+            paths,
             0,
             train_end_offset,
             score_drop_abs,
             score_clamp_abs,
-            score_source,
+            labels,
         )?;
-        let reader = match shuffle_window_records(teacher_shuffle_buffer_mib, batch_size)? {
-            Some(window_records) => TrainingPsvReader::Windowed(WindowedPsvReader::spawn(
-                source,
-                window_records,
-                teacher_shuffle,
-                teacher_shuffle_seed,
-            )),
-            None => TrainingPsvReader::Direct(Box::new(source)),
+        if let Some(path) = skip_mask {
+            source.set_skip_mask(path)?;
+        }
+        if sampling.skip_in_check {
+            source.check_pool = Some(Arc::new(Mutex::new(CheckPool::new(
+                num_workers,
+                Arc::clone(&source.stop),
+            )?)));
+        }
+        source.configure_sampling(sampling, keep_bucket.map(Arc::new));
+        if let Some(position) = resume {
+            if position.mixes.len() != mixes.len() {
+                return Err(io::Error::other("loader mixed teacher count differs"));
+            }
+            if teacher_shuffle_buffer_mib == 0
+                && (position.window_index.is_some() || position.window_offset != 0)
+            {
+                return Err(io::Error::other(
+                    "window position cannot resume a direct input stream",
+                ));
+            }
+            source.restore(position)?;
+        }
+        let mut counts = vec![Arc::clone(&source.sampling_counts)];
+        let window_records = shuffle_window_records(teacher_shuffle_buffer_mib, batch_size)?;
+        let mut reader = if mixes.is_empty() {
+            match window_records {
+                Some(window_records) => TrainingPsvReader::Windowed(WindowedPsvReader::spawn_at(
+                    source,
+                    window_records,
+                    teacher_shuffle,
+                    teacher_shuffle_seed,
+                    resume.and_then(|p| p.window_index).unwrap_or(0),
+                )),
+                None => TrainingPsvReader::Direct(Box::new(source)),
+            }
+        } else {
+            let mut mixed = MixedTeacherReader::new(source, mixes, mix_seed)?;
+            if let Some(position) = resume {
+                mixed.ordinal = position.ordinal;
+                for (reader, cursor) in mixed.sources[1..].iter_mut().zip(&position.mixes) {
+                    reader.restore(cursor)?;
+                }
+            }
+            counts = mixed
+                .sources
+                .iter()
+                .map(|s| Arc::clone(&s.sampling_counts))
+                .collect();
+            match window_records {
+                Some(window_records) => TrainingPsvReader::MixedWindowed(
+                    WindowedPsvReader::spawn_at(
+                        mixed,
+                        window_records,
+                        teacher_shuffle,
+                        teacher_shuffle_seed,
+                        resume.and_then(|p| p.window_index).unwrap_or(0),
+                    ),
+                    mixes.len() + 1,
+                ),
+                None => TrainingPsvReader::Mixed(Box::new(mixed)),
+            }
         };
-        Ok(Self::spawn_with_reader(
+        if let Some(position) = resume {
+            match &mut reader {
+                TrainingPsvReader::Windowed(r) => r.restore_window(position)?,
+                TrainingPsvReader::MixedWindowed(r, _) => r.restore_window(position)?,
+                _ => {}
+            }
+        }
+        let mut loader = Self::spawn_with_reader(
             batch_size,
             num_workers,
             bucket_mode,
@@ -1559,8 +3295,14 @@ impl BucketedPrefetchedLoader {
             num_buckets,
             monitor_active,
             reader,
-            path,
-        ))
+            &teacher_data_label(paths),
+        );
+        loader.sampling_counts = counts;
+        loader.position = resume.cloned().unwrap_or_default();
+        if let Some(assembly) = &mut loader.assembly {
+            assembly.resume_skip = resume.map_or(0, |p| p.bucket_skip);
+        }
+        Ok(loader)
     }
 
     /// Start decode workers for an already configured reader. `data_path` is used only in
@@ -1584,9 +3326,14 @@ impl BucketedPrefetchedLoader {
         // block しないようにする: result channel に最大 prefetch_depth、各 worker
         // が最大 1、main が最大 1。
         let n_slots = prefetch_depth + num_workers + 1;
+        let bucket_samplings = reader.bucket_samplings();
+        let bucket_filter = bucket_samplings.iter().any(Option::is_some);
+        let independent_sampling = bucket_samplings[0]
+            .as_ref()
+            .is_some_and(|sampling| sampling.keep_bucket.is_some());
         let stop = reader.stop_flag();
-        let reader = Arc::new(Mutex::new(reader));
-        let err_slot: Arc<Mutex<Option<io::Error>>> = Arc::new(Mutex::new(None));
+        let teacher_count = reader.teacher_count();
+        let reader = Arc::new(Mutex::new((reader, 0u64)));
         let active_hist: Option<Arc<Mutex<Vec<u64>>>> = if monitor_active {
             Some(Arc::new(Mutex::new(vec![
                 0u64;
@@ -1596,7 +3343,8 @@ impl BucketedPrefetchedLoader {
             None
         };
 
-        let (result_tx, result_rx) = mpsc::sync_channel::<BatchSlot>(prefetch_depth);
+        let (result_tx, result_rx) =
+            mpsc::sync_channel::<io::Result<(u64, DecodedChunk)>>(prefetch_depth);
         let (pool_tx, pool_rx) = mpsc::sync_channel::<BatchSlot>(n_slots);
         for _ in 0..n_slots {
             let slot = (
@@ -1612,15 +3360,15 @@ impl BucketedPrefetchedLoader {
         let mut handles = Vec::with_capacity(num_workers);
         for _ in 0..num_workers {
             let reader = Arc::clone(&reader);
-            let err_slot = Arc::clone(&err_slot);
             let pool_rx = Arc::clone(&pool_rx);
             let result_tx = result_tx.clone();
             let active_hist = active_hist.clone();
+            let bucket_samplings = bucket_samplings.clone();
             let worker_stop = Arc::clone(&stop);
             let data_path = Arc::clone(&data_path);
             let handle = thread::spawn(move || {
                 // 各 worker 専有の生 record scratch (iteration をまたいで reuse)。
-                let mut scratch: Vec<TeacherRecord> = Vec::with_capacity(batch_size);
+                let mut scratch: Vec<SourcedRecord> = Vec::with_capacity(batch_size);
                 // batch-local な active-feature histogram (計装 on のときだけ確保)。
                 // batch 末に共有 `active_hist` へ一括加算 → 1 position ごとの lock を
                 // 避ける。
@@ -1637,34 +3385,61 @@ impl BucketedPrefetchedLoader {
                         }
                     };
                     batch.reset();
+                    batch.teacher_counts.resize(teacher_count, 0);
                     buckets.clear();
 
                     // 短い critical section: 共有 reader から batch_size 件を
-                    // scratch に詰める (I/O のみ、decode はしない)。
+                    // scratch に詰める。王手判定は専用 pool の結果を入力順に消費する。
+                    let (sequence, mut before, position);
                     {
-                        let mut rdr = reader.lock().expect("reader mutex poisoned");
+                        let mut guard = reader.lock().expect("reader mutex poisoned");
+                        let (rdr, counter) = &mut *guard;
+                        sequence = *counter;
+                        *counter += 1;
                         scratch.clear();
-                        let mut failed: Option<io::Error> = None;
+                        before = if bucket_filter {
+                            rdr.position()
+                        } else {
+                            TeacherPosition::default()
+                        };
+                        let mut failed = rdr.replay_sampling(bucket_mode, num_buckets).err();
                         for _ in 0..batch_size {
+                            if failed.is_some() {
+                                break;
+                            }
                             match rdr.next() {
-                                Ok(record) => scratch.push(record),
+                                Ok(record) => {
+                                    if bucket_filter
+                                        && scratch.is_empty()
+                                        && before.window_index.is_none()
+                                    {
+                                        // The first window exposes its physical cursor after its first read.
+                                        let current = rdr.position();
+                                        if current.window_index.is_some() {
+                                            before = TeacherPosition {
+                                                window_offset: current.window_offset - 1,
+                                                ..current
+                                            };
+                                        }
+                                    }
+                                    scratch.push(record);
+                                }
                                 Err(e) => {
                                     failed = Some(e);
                                     break;
                                 }
                             }
                         }
-                        drop(rdr);
+                        position = rdr.position();
+                        drop(guard);
                         if let Some(e) = failed {
                             if worker_stop.load(Ordering::Relaxed) {
                                 return;
                             }
-                            // reader が exhausted: error を slot に置いて worker 終了
-                            // (借りた slot は捨てる; main は next_batch の err_slot 確認で気付く)。
-                            let mut slot = err_slot.lock().expect("err_slot mutex poisoned");
-                            if slot.is_none() {
-                                *slot = Some(e);
-                            }
+                            let _ = result_tx.send(Err(io::Error::new(
+                                e.kind(),
+                                format!("decode chunk {sequence}: {e}"),
+                            )));
                             return;
                         }
                     }
@@ -1674,21 +3449,57 @@ impl BucketedPrefetchedLoader {
                     // (Simple アーキ) では bucket mode ごとの per-position 計算を skip し worker CPU を
                     // 軽くする。Simple backend は `bucket_idx` を参照しない契約。
                     let mut failure: Option<io::Error> = None;
-                    for record in &scratch {
+                    let mut sources = Vec::new();
+                    for record in scratch.iter().copied() {
                         if worker_stop.load(Ordering::Relaxed) {
                             return;
                         }
-                        let board = match record.decode() {
-                            Ok(board) => board,
-                            Err(e) => {
-                                // 壊れた HCPE record。下の max_active 超過と同じく学習を止める。
-                                failure = Some(io::Error::new(
+                        let decode = || {
+                            record.record.decode().map_err(|e| {
+                                io::Error::new(
                                     e.kind(),
                                     format!("corrupt record in {}: {e}", data_path.display()),
-                                ));
-                                break;
+                                )
+                            })
+                        };
+                        let board = if independent_sampling {
+                            match BucketSampling::sample_independent_and_decode(
+                                &bucket_samplings,
+                                &record,
+                                decode,
+                            ) {
+                                Ok(Some(board)) => board,
+                                Ok(None) => continue,
+                                Err(e) => {
+                                    failure = Some(e);
+                                    break;
+                                }
+                            }
+                        } else {
+                            match decode() {
+                                Ok(board) => board,
+                                Err(e) => {
+                                    failure = Some(e);
+                                    break;
+                                }
                             }
                         };
+                        let bucket =
+                            compute_bucket.then(|| bucket_mode.bucket_board(&board, num_buckets));
+                        if bucket_filter && !independent_sampling {
+                            match BucketSampling::finish_candidate(
+                                &bucket_samplings,
+                                &record,
+                                bucket.expect("bucket sampling requires buckets"),
+                            ) {
+                                Ok(true) => {}
+                                Ok(false) => continue,
+                                Err(e) => {
+                                    failure = Some(e);
+                                    break;
+                                }
+                            }
+                        }
                         match batch.push_decoded_counting(&board, local_hist.as_deref_mut()) {
                             Ok(pushed) => {
                                 debug_assert!(
@@ -1697,27 +3508,29 @@ impl BucketedPrefetchedLoader {
                                 );
                             }
                             Err(e) => {
-                                // max_active 超過: reader error と同じく err_slot に
-                                // 積んで worker 終了。単一 worker error なので channel は
-                                // 閉じないが、next_batch が recv 前の err_slot 確認で検出し
-                                // 明示エラーを返す (借りた slot は捨てる)。
                                 failure = Some(e);
                                 break;
                             }
                         }
-                        if compute_bucket {
-                            buckets.push(i32::from(bucket_mode.bucket_board(&board, num_buckets)));
+                        if teacher_count != 0 {
+                            batch.teacher_counts[record.source()] += 1;
+                            if bucket_filter {
+                                sources.push(record.source());
+                            }
+                        }
+                        if let Some(bucket) = bucket {
+                            buckets.push(i32::from(bucket));
                         }
                     }
                     if let Some(e) = failure {
-                        let mut slot = err_slot.lock().expect("err_slot mutex poisoned");
-                        if slot.is_none() {
-                            *slot = Some(e);
-                        }
+                        let _ = result_tx.send(Err(io::Error::new(
+                            e.kind(),
+                            format!("decode chunk {sequence}: {e}"),
+                        )));
                         return;
                     }
-                    debug_assert_eq!(batch.n_positions, batch_size);
-                    debug_assert!(!compute_bucket || buckets.len() == batch_size);
+                    debug_assert!(bucket_filter || batch.n_positions == batch_size);
+                    debug_assert!(!compute_bucket || buckets.len() == batch.n_positions);
 
                     // batch-local histogram を共有 accumulator に flush して 0 に戻す
                     // (batch 単位の lock)。`active_hist` / `local_hist` は同時に
@@ -1734,7 +3547,18 @@ impl BucketedPrefetchedLoader {
                     }
 
                     // main へ。受信側が落ちていたら (loader drop) 終了。
-                    if result_tx.send((batch, buckets)).is_err() {
+                    if result_tx
+                        .send(Ok((
+                            sequence,
+                            DecodedChunk {
+                                before,
+                                after: position,
+                                sources,
+                                slot: (batch, buckets),
+                            },
+                        )))
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -1747,14 +3571,100 @@ impl BucketedPrefetchedLoader {
 
         Self {
             result_rx: Some(result_rx),
+            pending: BTreeMap::new(),
+            assembly: bucket_filter.then(|| BucketAssembly {
+                chunk: None,
+                offset: 0,
+                resume_skip: 0,
+                outputs: Mutex::new(Vec::new()),
+                batch_size,
+                feature_set,
+                teacher_count,
+            }),
+            next_sequence: 0,
+            ordered: true,
+            position: TeacherPosition::default(),
+            sampling_counts: Vec::new(),
+            bucket_samplings,
             pool_tx: Some(pool_tx),
-            err_slot,
             active_hist,
             handles,
             stop,
             #[cfg(test)]
             after_stop: None,
         }
+    }
+
+    /// Cumulative physical reads and survivors, including prefetched records.
+    pub fn sampling_counts(&self) -> (u64, u64) {
+        self.sampling_teacher_counts()
+            .into_iter()
+            .fold((0, 0), |(r, k), (read, kept)| (r + read, k + kept))
+    }
+
+    /// Cumulative physical reads and survivors for each teacher in argument order.
+    pub fn sampling_teacher_counts(&self) -> Vec<(u64, u64)> {
+        self.sampling_counts
+            .iter()
+            .map(|counts| {
+                (
+                    counts.read.load(Ordering::Relaxed),
+                    counts.kept.load(Ordering::Relaxed),
+                )
+            })
+            .collect()
+    }
+
+    /// Primary teacher's cumulative decided-filter survivors and skips, including prefetch.
+    pub(crate) fn decided_sampling_counts(&self) -> (u64, u64) {
+        self.sampling_counts.first().map_or((0, 0), |counts| {
+            (
+                counts.decided_kept.load(Ordering::Relaxed),
+                counts.decided_skipped.load(Ordering::Relaxed),
+            )
+        })
+    }
+
+    /// Primary teacher's cumulative WLD filter decisions, excluding exempt rows.
+    pub fn wld_sampling_counts(&self) -> (u64, u64) {
+        self.sampling_counts.first().map_or((0, 0), |counts| {
+            (
+                counts.wld_kept.load(Ordering::Relaxed),
+                counts.wld_skipped.load(Ordering::Relaxed),
+            )
+        })
+    }
+
+    /// In-check exclusions after reader sampling per teacher, including prefetch and epoch rereads.
+    pub fn skipped_in_check_counts(&self) -> Vec<u64> {
+        self.sampling_counts
+            .iter()
+            .map(|counts| counts.skipped_in_check.load(Ordering::Relaxed))
+            .collect()
+    }
+
+    /// Mask exclusions after reader sampling per teacher, including prefetch and epoch rereads.
+    pub fn skipped_by_mask_counts(&self) -> Vec<u64> {
+        self.sampling_counts
+            .iter()
+            .map(|counts| counts.skipped_by_mask.load(Ordering::Relaxed))
+            .collect()
+    }
+
+    /// Bucket reads count decoded candidates after reader filters; counts include prefetch.
+    pub fn sampling_bucket_counts(&self) -> Option<Vec<(u64, u64)>> {
+        let first = self.bucket_samplings.first()?.as_ref()?;
+        if first.buckets.is_empty() {
+            return None;
+        }
+        let mut counts = vec![(0, 0); first.buckets.len()];
+        for sampling in self.bucket_samplings.iter().flatten() {
+            for (total, bucket) in counts.iter_mut().zip(&sampling.buckets) {
+                total.0 += bucket.read.load(Ordering::Relaxed);
+                total.1 += bucket.kept.load(Ordering::Relaxed);
+            }
+        }
+        Some(counts)
     }
 
     /// `--monitor-active-features` の histogram の現時点 snapshot を返す
@@ -1768,6 +3678,36 @@ impl BucketedPrefetchedLoader {
             .map(|h| h.lock().expect("active_hist mutex poisoned").clone())
     }
 
+    fn next_chunk(&mut self) -> io::Result<Option<DecodedChunk>> {
+        loop {
+            if let Some(chunk) = self.pending.remove(&self.next_sequence) {
+                self.next_sequence += 1;
+                return Ok(Some(chunk));
+            }
+            match self
+                .result_rx
+                .as_ref()
+                .expect("result_rx present until Drop")
+                .recv()
+            {
+                Ok(Ok((sequence, chunk))) => {
+                    if !self.ordered {
+                        return Ok(Some(chunk));
+                    }
+                    self.pending.insert(sequence, chunk);
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) if !self.pending.is_empty() => {
+                    return Err(io::Error::other(format!(
+                        "decode workers stopped before chunk {}",
+                        self.next_sequence
+                    )));
+                }
+                Err(_) => return Ok(None),
+            }
+        }
+    }
+
     /// 次の `(Batch, per-position bucket)` を取得。返り値:
     /// - `Ok(Some((batch, buckets)))`: 正常 batch (`batch.n_positions == batch_size`)
     /// - `Err(e)`: worker が reader から io::Error (barren-exhaustion 等) を受けた
@@ -1776,45 +3716,118 @@ impl BucketedPrefetchedLoader {
     ///
     /// 消費後は [`Self::recycle`] で `(batch, buckets)` を返すこと (ring buffer)。
     pub fn next_batch(&mut self) -> io::Result<Option<BatchSlot>> {
-        // 単一 worker でのみ起きる error (max_active 超過等) は、全 worker の exit
-        // = result channel close を待たずに surface する必要がある。生存 worker は
-        // epoch wrap で batch を供給し続け channel が閉じないため、recv 前に
-        // err_slot を確認する (確認漏れ時も channel close 経路が backstop)。
-        if let Some(e) = self
-            .err_slot
+        let Some(mut assembly) = self.assembly.take() else {
+            return self.next_chunk().map(|chunk| {
+                chunk.map(|chunk| {
+                    self.position = chunk.after;
+                    chunk.slot
+                })
+            });
+        };
+        let result = self.assemble_batch(&mut assembly);
+        self.assembly = Some(assembly);
+        result
+    }
+
+    fn assemble_batch(&mut self, assembly: &mut BucketAssembly) -> io::Result<Option<BatchSlot>> {
+        let mut output = assembly
+            .outputs
             .lock()
-            .expect("err_slot mutex poisoned")
-            .take()
-        {
-            return Err(e);
-        }
-        match self
-            .result_rx
-            .as_ref()
-            .expect("result_rx present until Drop")
-            .recv()
-        {
-            Ok(slot) => Ok(Some(slot)),
-            Err(_) => {
-                // 全 worker exit → result channel close。残った error を確認。
-                if let Some(e) = self
-                    .err_slot
-                    .lock()
-                    .expect("err_slot mutex poisoned")
-                    .take()
-                {
-                    Err(e)
-                } else {
-                    Ok(None)
+            .expect("output pool poisoned")
+            .pop()
+            .unwrap_or_else(|| {
+                (
+                    Batch::with_capacity(assembly.batch_size, assembly.feature_set),
+                    Vec::with_capacity(assembly.batch_size),
+                )
+            });
+        output.0.reset();
+        output.0.teacher_counts.resize(assembly.teacher_count, 0);
+        output.1.clear();
+        let mut position = self.position.clone();
+        while output.0.n_positions < assembly.batch_size {
+            if assembly.chunk.is_none() {
+                let Some(chunk) = self.next_chunk()? else {
+                    return Ok(None);
+                };
+                // A saved skip counts accepted records, which can span several smaller
+                // decode chunks when resuming with a smaller batch size.
+                if assembly.resume_skip >= chunk.slot.0.n_positions && assembly.resume_skip > 0 {
+                    assembly.resume_skip -= chunk.slot.0.n_positions;
+                    position = chunk.after;
+                    if let Some(tx) = &self.pool_tx {
+                        let _ = tx.send(chunk.slot);
+                    }
+                    continue;
+                }
+                assembly.offset = assembly.resume_skip;
+                assembly.resume_skip = 0;
+                assembly.chunk = Some(chunk);
+            }
+            let chunk = assembly.chunk.as_ref().expect("assembly chunk");
+            let start = assembly.offset;
+            let count =
+                (chunk.slot.0.n_positions - start).min(assembly.batch_size - output.0.n_positions);
+            let dst = output.0.n_positions;
+            let src = &chunk.slot.0;
+            let max_active = src.max_active;
+            output.0.stm_indices[dst * max_active..(dst + count) * max_active].copy_from_slice(
+                &src.stm_indices[start * max_active..(start + count) * max_active],
+            );
+            output.0.nstm_indices[dst * max_active..(dst + count) * max_active].copy_from_slice(
+                &src.nstm_indices[start * max_active..(start + count) * max_active],
+            );
+            output.0.nnz[dst..dst + count].copy_from_slice(&src.nnz[start..start + count]);
+            output.0.score[dst..dst + count].copy_from_slice(&src.score[start..start + count]);
+            output.0.wdl[dst..dst + count].copy_from_slice(&src.wdl[start..start + count]);
+            output.0.per_pos_norm[dst..dst + count]
+                .copy_from_slice(&src.per_pos_norm[start..start + count]);
+            if !chunk.slot.1.is_empty() {
+                output
+                    .1
+                    .extend_from_slice(&chunk.slot.1[start..start + count]);
+            }
+            if assembly.teacher_count != 0 {
+                for &source in &chunk.sources[start..start + count] {
+                    output.0.teacher_counts[source] += 1;
                 }
             }
+            output.0.n_positions += count;
+            assembly.offset += count;
+            if assembly.offset == src.n_positions {
+                let chunk = assembly.chunk.take().expect("exhausted chunk");
+                position = chunk.after;
+                if let Some(tx) = &self.pool_tx {
+                    let _ = tx.send(chunk.slot);
+                }
+            } else {
+                position = TeacherPosition {
+                    bucket_skip: assembly.offset,
+                    ..chunk.before.clone()
+                };
+            }
         }
+        self.position = position;
+        Ok(Some(output))
+    }
+
+    /// Position after the last batch delivered to the training loop, excluding prefetch.
+    pub fn position(&self) -> &TeacherPosition {
+        &self.position
     }
 
     /// 消費済み `(Batch, buckets)` を pool に返す (worker が再利用する)。
     /// pool channel は ring の全 slot 容量を持つので block しない。worker が
     /// 既に全員終了していたら send は失敗するが無視してよい (loader drop 経路)。
     pub fn recycle(&self, slot: BatchSlot) {
+        if let Some(assembly) = &self.assembly {
+            assembly
+                .outputs
+                .lock()
+                .expect("output pool poisoned")
+                .push(slot);
+            return;
+        }
         if let Some(tx) = self.pool_tx.as_ref() {
             let _ = tx.send(slot);
         }
@@ -1953,6 +3966,46 @@ mod tests {
             .join("shogi-format/tests/data/sample.psv")
     }
 
+    #[test]
+    fn teacher_files_are_read_as_one_range_in_the_given_order() {
+        let bytes = std::fs::read(sample_psv_path()).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("nnue-train-multi-data-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths: Vec<PathBuf> = [&bytes[..1480], &bytes[1480..1480], &bytes[1480..]]
+            .iter()
+            .enumerate()
+            .map(|(i, part)| {
+                let path = dir.join(format!("{i}.psv"));
+                std::fs::write(&path, part).unwrap();
+                path
+            })
+            .collect();
+        let read_all = |mut loader: TeacherFileLoader| {
+            let mut records = Vec::new();
+            while let Some(TeacherRecord::Psv(psv)) = loader.next_record().unwrap() {
+                records.push(*psv.as_bytes());
+            }
+            records
+        };
+        assert_eq!(teacher_data_bytes(&paths).unwrap(), 4000);
+        for (start, end) in [(0, 4000), (400, 3600), (1440, 1520), (2000, 2000)] {
+            assert_eq!(
+                read_all(TeacherFileLoader::new_range(&paths, start, end).unwrap()),
+                read_all(TeacherFileLoader::new_range(&[sample_psv_path()], start, end).unwrap()),
+                "range [{start}, {end})"
+            );
+        }
+        assert!(TeacherFileLoader::new_range(&paths, 0, 4040).is_err());
+        assert!(TeacherFileLoader::new_range(&paths, 20, 4000).is_err());
+        let hcpe = dir.join("3.hcpe");
+        std::fs::write(&hcpe, []).unwrap();
+        assert!(teacher_format(&[&paths[2], &hcpe]).is_err());
+        std::fs::write(&paths[0], &bytes[..1490]).unwrap();
+        assert!(teacher_data_bytes(&paths).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn synthetic_override_files(
         name: &str,
         base_scores: &[i16],
@@ -2000,7 +4053,7 @@ mod tests {
         score_override: Option<&Path>,
     ) -> WindowedPsvReader {
         let source = PsvEpochReader::new_range(
-            data,
+            &[data],
             0,
             records as u64 * PSV_RECORD_BYTES,
             None,
@@ -2016,8 +4069,8 @@ mod tests {
         assert_eq!(shuffle_window_records(0, 65_536).unwrap(), None);
         let records = shuffle_window_records(4096, 65_536).unwrap().unwrap();
         assert_eq!(records % 65_536, 0);
-        assert!(records * PSV_RECORD_BYTES as usize <= 4096 * MIB_BYTES);
-        assert!((records + 65_536) * PSV_RECORD_BYTES as usize > 4096 * MIB_BYTES);
+        assert!(records * std::mem::size_of::<SourcedRecord>() <= 4096 * MIB_BYTES);
+        assert!((records + 65_536) * std::mem::size_of::<SourcedRecord>() > 4096 * MIB_BYTES);
         assert!(shuffle_window_records(1, 65_536).is_err());
     }
 
@@ -2071,7 +4124,7 @@ mod tests {
         let dl = [101, 102, 103, 104, 105];
         let path = synthetic_dual_file("window", &base, &dl, &[0; 5]);
         let source = PsvEpochReader::new_range(
-            &path,
+            &[&path],
             0,
             base.len() as u64 * PSV_RECORD_BYTES,
             None,
@@ -2124,12 +4177,113 @@ mod tests {
     }
 
     #[test]
+    fn tree_sample_batches_preserve_unmarked_labels_and_select_independent_bits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("samples.psv");
+        let sample = std::fs::read(sample_psv_path()).unwrap();
+        for marked in [false, true] {
+            let mut bytes = sample[..4 * PSV_RECORD_BYTES as usize].to_vec();
+            for (i, record) in bytes.chunks_exact_mut(40).enumerate() {
+                record[32..34].copy_from_slice(&(100 + i as i16).to_le_bytes());
+                record[34..36].copy_from_slice(&(200 + i as i16).to_le_bytes());
+                record[38] = match i {
+                    0 => (-1_i8) as u8,
+                    1 => 1,
+                    _ => 0,
+                };
+                record[39] = (i % 2) as u8 | if marked && i >= 2 { 2 } else { 0 };
+            }
+            std::fs::write(&path, bytes).unwrap();
+            let read = |enabled: bool, dual: bool| {
+                let mut loader = BucketedPrefetchedLoader::spawn_with_score_sources(
+                    &[&path],
+                    4,
+                    None,
+                    None,
+                    1,
+                    BucketMode::KingRank9,
+                    test_spec(),
+                    true,
+                    9,
+                    160,
+                    false,
+                    LabelOptions {
+                        score_source: dual.then_some(ScoreSource::DualLabel(DualLabelMode::Gated)),
+                        tree_sample_eval_only: enabled,
+                    },
+                    1,
+                    false,
+                    0,
+                    Default::default(),
+                )
+                .unwrap();
+                loader.next_batch().unwrap().unwrap().0
+            };
+            let plain = read(false, false);
+            let enabled = read(true, false);
+            assert_eq!(
+                plain.score.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                enabled
+                    .score
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+            for i in 0..4 {
+                assert_eq!(plain.wdl[i], [0.0, 1.0, 0.5, 0.5][i]);
+                assert_eq!(
+                    enabled.wdl[i].to_bits(),
+                    if marked && i >= 2 {
+                        EVAL_ONLY_WDL
+                    } else {
+                        plain.wdl[i]
+                    }
+                    .to_bits()
+                );
+            }
+            let dual = read(true, true);
+            assert_eq!(dual.score, [200.0, 101.0, 202.0, 103.0]);
+            assert_eq!(dual.wdl, enabled.wdl);
+            if !marked {
+                let disabled = read(false, true);
+                assert_eq!(disabled.score, dual.score);
+                assert_eq!(disabled.wdl, dual.wdl);
+            }
+        }
+    }
+
+    #[test]
+    fn tree_sample_rejects_reserved_bits_and_hcpe() {
+        let path = synthetic_dual_file("tree-reserved", &[1, 2], &[11, 12], &[0, 4]);
+        let options = LabelOptions {
+            score_source: None,
+            tree_sample_eval_only: true,
+        };
+        let mut reader = PsvEpochReader::new_range(&[&path], 0, 80, None, None, options).unwrap();
+        reader.next().unwrap();
+        let err = reader.next().err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("record 1"));
+        assert!(err.to_string().contains(&path.display().to_string()));
+        std::fs::remove_file(path).unwrap();
+        let err =
+            PsvEpochReader::new_range(&[Path::new("samples.hcpe")], 0, 38, None, None, options)
+                .err()
+                .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("--tree-sample-eval-only requires PSV")
+        );
+    }
+
+    #[test]
     fn dual_label_all_replaces_every_score_and_wraps() {
         let base = [1, 2, 3];
         let dl = [101, -202, 303];
         let path = synthetic_dual_file("all-wrap", &base, &dl, &[1, 0, 1]);
         let mut reader = PsvEpochReader::new_range(
-            &path,
+            &[&path],
             0,
             3 * PSV_RECORD_BYTES,
             None,
@@ -2152,7 +4306,7 @@ mod tests {
             .collect();
         let path = synthetic_dual_file("gated-boundaries", &base, &dl, &gates);
         let mut reader = PsvEpochReader::new_range(
-            &path,
+            &[&path],
             0,
             17 * PSV_RECORD_BYTES,
             None,
@@ -2177,7 +4331,7 @@ mod tests {
     fn dual_label_rejects_reserved_padding_bits_with_index_and_path() {
         let path = synthetic_dual_file("reserved-bits", &[1, 2, 3], &[11, 12, 13], &[0, 2, 0]);
         let mut reader = PsvEpochReader::new_range(
-            &path,
+            &[&path],
             0,
             3 * PSV_RECORD_BYTES,
             None,
@@ -2205,7 +4359,7 @@ mod tests {
         let dl = [100, 101, 102, 103, 104];
         let path = synthetic_dual_file("range", &base, &dl, &[0; 5]);
         let mut reader = PsvEpochReader::new_range(
-            &path,
+            &[&path],
             2 * PSV_RECORD_BYTES,
             5 * PSV_RECORD_BYTES,
             None,
@@ -2224,7 +4378,7 @@ mod tests {
         let path =
             synthetic_dual_file("drop-clamp-order", &[10, 20, 30], &[500, 50, -250], &[0; 3]);
         let mut reader = PsvEpochReader::new_range(
-            &path,
+            &[&path],
             0,
             3 * PSV_RECORD_BYTES,
             Some(400),
@@ -2244,7 +4398,7 @@ mod tests {
         let replacement = [101, -202, 303];
         let (data, scores, _) = synthetic_override_files("all-wrap", &base, &replacement, None);
         let mut reader = PsvEpochReader::new_range(
-            &data,
+            &[&data],
             0,
             3 * PSV_RECORD_BYTES,
             None,
@@ -2271,7 +4425,7 @@ mod tests {
         let (data, scores, mask_path) =
             synthetic_override_files("mask-boundary", &base, &replacement, Some(&mask));
         let mut reader = PsvEpochReader::new_range(
-            &data,
+            &[&data],
             0,
             17 * PSV_RECORD_BYTES,
             None,
@@ -2301,7 +4455,7 @@ mod tests {
         let replacement = [100, 101, 102, 103, 104];
         let (data, scores, _) = synthetic_override_files("range", &base, &replacement, None);
         let mut reader = PsvEpochReader::new_range(
-            &data,
+            &[&data],
             2 * PSV_RECORD_BYTES,
             5 * PSV_RECORD_BYTES,
             None,
@@ -2326,7 +4480,7 @@ mod tests {
         let (data, scores, mask_path) =
             synthetic_override_files("mask-range-wrap", &base, &replacement, Some(&mask));
         let mut reader = PsvEpochReader::new_range(
-            &data,
+            &[&data],
             3 * PSV_RECORD_BYTES,
             11 * PSV_RECORD_BYTES,
             None,
@@ -2359,7 +4513,7 @@ mod tests {
         }
         std::fs::write(&materialized, bytes).unwrap();
         let mut overridden = PsvEpochReader::new_range(
-            &data,
+            &[&data],
             0,
             3 * PSV_RECORD_BYTES,
             Some(400),
@@ -2371,7 +4525,7 @@ mod tests {
         )
         .unwrap();
         let mut concrete = PsvEpochReader::new_range(
-            &materialized,
+            &[&materialized],
             0,
             3 * PSV_RECORD_BYTES,
             Some(400),
@@ -2400,7 +4554,7 @@ mod tests {
             let bad = scores.with_extension(format!("scores-{delta}"));
             let size = (replacement.len() as i64 * 2 + delta) as usize;
             std::fs::write(&bad, vec![0_u8; size]).unwrap();
-            let err = ScoreOverrideReader::new(&data, &bad, None, 0).unwrap_err();
+            let err = ScoreOverrideReader::new(&[&data], &bad, None, 0).unwrap_err();
             let _ = std::fs::remove_file(&bad);
             assert!(err.to_string().contains("expected 18 bytes"));
         }
@@ -2408,7 +4562,7 @@ mod tests {
             let bad = scores.with_extension(format!("mask-{delta}"));
             let size = (2_i64 + delta) as usize;
             std::fs::write(&bad, vec![0_u8; size]).unwrap();
-            let err = ScoreOverrideReader::new(&data, &scores, Some(&bad), 0).unwrap_err();
+            let err = ScoreOverrideReader::new(&[&data], &scores, Some(&bad), 0).unwrap_err();
             let _ = std::fs::remove_file(&bad);
             assert!(err.to_string().contains("expected 2 bytes"));
         }
@@ -2425,7 +4579,7 @@ mod tests {
             synthetic_override_files("unused-mask-bits", &base, &replacement, Some(&mask));
 
         let err = match PsvEpochReader::new_range(
-            &data,
+            &[&data],
             0,
             9 * PSV_RECORD_BYTES,
             None,
@@ -2973,7 +5127,7 @@ mod tests {
 
         let end = base_bytes.len() as u64;
         let mut sidecar = BucketedPrefetchedLoader::spawn_with_score_sources(
-            &base_path,
+            &[&base_path],
             16,
             None,
             None,
@@ -2991,10 +5145,11 @@ mod tests {
             0,
             false,
             0,
+            Default::default(),
         )
         .unwrap();
         let mut inline = BucketedPrefetchedLoader::spawn_with_score_sources(
-            &dual_path,
+            &[&dual_path],
             16,
             None,
             None,
@@ -3009,6 +5164,7 @@ mod tests {
             0,
             false,
             0,
+            Default::default(),
         )
         .unwrap();
 
@@ -3177,7 +5333,7 @@ mod tests {
 
         let end = full_range_end(&path);
         let mut loader = BucketedPrefetchedLoader::spawn_with_score_sources(
-            &path,
+            &[&path],
             8,
             None,
             None,
@@ -3192,6 +5348,7 @@ mod tests {
             0,
             false,
             0,
+            Default::default(),
         )
         .expect("spawn multi-worker dual-label loader");
         let mut error = None;
@@ -3325,7 +5482,7 @@ mod tests {
         // 100 record 分 next() しても barren error にならず (= range 内 wrap が
         // 効いている)、各 record が必ず内容を返すことを確認する。
         let mut reader =
-            PsvEpochReader::new_range(&sample_psv_path(), 2800, 4000, None, None, None).unwrap();
+            PsvEpochReader::new_range(&[sample_psv_path()], 2800, 4000, None, None, None).unwrap();
         for i in 0..100 {
             let _psv = reader
                 .next()
@@ -3352,7 +5509,7 @@ mod tests {
         std::fs::write(&tmp, &bytes).expect("write synthetic psv");
 
         let mut reader =
-            PsvEpochReader::new_range(&tmp, 0, bytes.len() as u64, Some(32000), Some(100), None)
+            PsvEpochReader::new_range(&[&tmp], 0, bytes.len() as u64, Some(32000), Some(100), None)
                 .unwrap();
         let got: Vec<i16> = (0..5).map(|_| reader.next().unwrap().score()).collect();
         std::fs::remove_file(&tmp).ok();
@@ -3391,3 +5548,11 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
     }
 }
+
+#[cfg(test)]
+#[path = "dataloader_sampling_tests.rs"]
+mod sampling_tests;
+
+#[cfg(test)]
+#[path = "dataloader_mixing_tests.rs"]
+mod mixing_tests;

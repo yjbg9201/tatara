@@ -1,12 +1,27 @@
-use std::io::Write;
-#[cfg(feature = "gpu")]
 use std::path::Path;
 
 #[cfg(feature = "gpu")]
 use gpu_runtime::{CudaStream, DeviceBuffer};
 use nnue_format::ArchKind;
 use nnue_train::dataloader::BucketMode;
-use shogi_features::{FeatureSet, FeatureSetSpec};
+use nnue_train::optimizer::OptimizerKind;
+#[cfg(any(feature = "gpu", test))]
+use nnue_train::raw_checkpoint::read_raw_ckpt_group_len;
+#[cfg(test)]
+pub(crate) use nnue_train::raw_checkpoint::write_f32_slice;
+#[cfg(any(feature = "gpu", test))]
+pub(crate) use nnue_train::raw_checkpoint::write_raw_ckpt_header;
+use nnue_train::raw_checkpoint::{
+    F32_IO_CHUNK_BYTES, PARTIAL_THREAT_CKPT_VERSION, PARTIAL_THREAT_RADAM_CKPT_VERSION,
+    PARTIAL_THREAT_SGD_CKPT_VERSION, RawCkptReadMode, RawCkptReader, SGD_CHECKPOINT_VERSION,
+    read_raw_ckpt_exact,
+};
+#[cfg(feature = "gpu")]
+use nnue_train::raw_checkpoint::{MAX_RUN_ID_BYTES, write_raw_ckpt_group};
+#[cfg(test)]
+pub(crate) use nnue_train::raw_checkpoint::{RAW_CKPT_MAGIC, RAW_CKPT_VERSION};
+pub(crate) use nnue_train::raw_checkpoint::{RawCkptArch, RawCkptMeta};
+use shogi_features::FeatureSet;
 
 #[cfg(feature = "gpu")]
 use crate::arch::{FT_OPT_M_SCALE, FT_OPT_V_SCALE};
@@ -16,10 +31,15 @@ use crate::trainer_common::MomentBuf;
 // ===========================================================================
 // raw checkpoint format (`--resume` 用)
 //
-// layout (全 little-endian、現行 RAW_CKPT_VERSION = 11):
+// layout (全 little-endian):
 //
 //   magic        b"RNRC"             (4 bytes)
-//   version      u32 (11)             (4 bytes)
+//   version      u32 (1..=20)              (4 bytes)
+//   v16 envelope u32 layout (11..=15) + u64 LR total steps; remainder uses layout
+//   v17 envelope u32 layout + u64 LR total steps (0 = absent) + u8 Adam bias correction
+//   v18 envelope v17 fields + u64 QAT warmup steps
+//   v19 envelope v17 fields + u16 FT scale + u8 warmup flag + optional u64 QAT warmup steps
+//   v20 envelope v19 fields + f32 king virtual learning-rate multiplier
 //   fs_name_len  u32                 (4 bytes、feature set canonical 名の長さ)
 //   fs_name      UTF-8 [fs_name_len]  (feature set canonical 名、例 "halfka-hm-merged")
 //   ft_in        u64                 (学習側 FT 入力次元、feature set 依存)
@@ -27,6 +47,7 @@ use crate::trainer_common::MomentBuf;
 //   max_active   u64                 (学習側の 1 perspective あたり active feature 数)
 //   ft_factorize u8                  (v6+、FT factorizer 有効 flag)
 //   feature_hash u32                 (v7+、feature mapping identity)
+//   threat_width u64               (v13+, packed Threat row width)
 //   run_id_len   u32                 (4 bytes、producer run id の長さ、0 可)
 //   run_id       UTF-8 [run_id_len]   (この checkpoint を書いた run の experiment.json `id`)
 //   arch_len     u32                 (4 bytes、arch kind canonical 名の長さ)
@@ -40,7 +61,7 @@ use crate::trainer_common::MomentBuf;
 //   step_count   u64  (optimizer step counter)
 //   lr_horizon   u64  (v5+、LR schedule の終端 superbatch。0 = horizon 無し)
 //   fv_scale     i32  (v9+、Simple の実効 evaluation scale。0 = 未記録)
-//   qat_mode     u32  (v10+, 0 = off, 1 = dense LayerStack)
+//   qat_flags    u32  (v10+, 0 = off, 1 = dense)
 //   net_id_len   u32  (v11+、producer net id の長さ、0 = 未記録)
 //   net_id       UTF-8 [net_id_len] (この checkpoint を書いた run の net id)
 //   recipe_fp    u64  (v11+、producer のレシピの指紋。0 = 未記録)
@@ -55,82 +76,8 @@ use crate::trainer_common::MomentBuf;
 //
 // header 部の write / read は write_raw_ckpt_header / read_raw_ckpt_header、
 // group 本体込みの file 全体は save_raw_checkpoint_file / load_raw_checkpoint_file。
-// version 互換規則 (1..=11 の受理と各 version の差分) は RAW_CKPT_VERSION の doc を参照。
+// version 互換規則は RAW_CKPT_VERSION の doc を参照。
 // ===========================================================================
-
-/// raw checkpoint format magic (`b"RNRC"` = "RShogi Nnue Resume Checkpoint")。
-/// weight group raw f32 + optimizer state + step + superbatch を 1 file に
-/// まとめた self-contained format。
-pub(crate) const RAW_CKPT_MAGIC: [u8; 4] = *b"RNRC";
-
-/// raw checkpoint format version。
-///
-/// - `1`: no feature-set header; the weights are always `halfka-hm-merged`.
-/// - `2`: a self-describing feature-set header (canonical name + `ft_in` +
-///   `ft_out` + `max_active`) follows the magic + version fields.
-/// - `3`: a producer run id (length-prefixed UTF-8 — the experiment.json `id`
-///   of the run that wrote the checkpoint) follows the feature-set header.
-///   `--resume` reads it to fill `lineage.parent_id`.
-/// - `4`: an arch-kind name (length-prefixed UTF-8) and a topology header (a
-///   count-prefixed list of `u64` layer dimensions) follow the producer run
-///   id. They pin which architecture and layer shape the checkpoint belongs
-///   to, so a checkpoint written by one architecture cannot be resumed by
-///   another.
-/// - `5`: a `u64` LR-schedule horizon (the superbatch at which the LR curve
-///   reaches its terminal value — the decay `final_superbatch` or one-cycle
-///   `total_superbatch`) follows `step_count`. `0` means "no horizon recorded"
-///   (the producing schedule had none, e.g. step / constant / drop). `--resume`
-///   prefers it over the `--superbatches`-derived default so the curve is
-///   reproduced independently of `--superbatches`.
-///
-/// - `6`: a FT-factorizer flag byte follows `max_active` in the feature-set
-///   header, and the `ft_in` field holds the **training-side row count**
-///   (`train_ft_in`; equal to the base `ft_in` whenever the factorizer is
-///   off, so v6 files written without the factorizer keep the v2 field
-///   semantics). `max_active` stays the base per-position active count — the
-///   sparse index stream is factorizer-independent (virtual rows are wired
-///   through dense fold / reduce kernels, not through sparse indices). The
-///   flag pins whether the checkpoint's FT weight rows include the
-///   training-time virtual factorizer block; resuming across
-///   `--ft-factorize` on/off is rejected. Some factorized v6 files record
-///   `2 × max_active` in this field (written by an implementation that
-///   routed virtual features through the sparse index stream); the reader
-///   accepts that value too, because the tensor payload is identical either
-///   way.
-///
-/// - `7`: a `u32` feature hash follows the FT-factorizer flag in the
-///   feature-set header. It distinguishes feature mappings that share the
-///   same canonical feature-set name and dimensions.
-///
-/// - `8`: a bucket-mode name (length-prefixed UTF-8, empty when the architecture
-///   has no bucket concept) follows the arch-kind name. Cross-bucket-mode resumes
-///   are rejected. The reader also accepts the deprecated alias spelling
-///   "progress8kpabs" and treats it as "progresskpabs". "progresskpabsq16" is a
-///   distinct mode, so resuming across it and "progresskpabs" is rejected too. For v<=7 layerstack
-///   checkpoints the mode is absent and is interpreted as "progresskpabs" (the
-///   only mode that existed when they were written).
-///
-/// - `9`: an `i32` `fv_scale` follows the LR-schedule horizon. `0` means "not
-///   recorded"; positive values preserve the Simple trainer's effective export
-///   scale across resume. Negative values are rejected as corrupt.
-///
-/// - `10`: a u32 QAT mode follows fv_scale: 0 = off, 1 = dense LayerStack.
-///   Earlier versions imply off. Unknown modes and dense Simple files are rejected.
-///
-/// - `11`: the producer net id (length-prefixed UTF-8, empty = not recorded) and
-///   a `u64` recipe fingerprint (`0` = not recorded) follow the QAT mode.
-///   `--resume` compares them with the resuming run to record whether it
-///   continues the producer's training or forks a new experiment from it.
-///
-/// `load_raw_checkpoint` accepts versions 1..=11. Version 1 is interpreted as
-/// `halfka-hm-merged`; versions 1..=3 predate the arch-kind header and are
-/// interpreted as `layerstack`. Versions above 11 are rejected. The producer
-/// run id is absent (`None`) for versions 1 and 2; the LR horizon is absent
-/// (`None`) for versions 1..=4; the factorizer flag is absent (false) for
-/// versions 1..=5; the feature hash is absent for versions 1..=6; `fv_scale`
-/// is absent (`None`) for versions 1..=8; the producer net id and recipe
-/// fingerprint are absent (`None`) for versions 1..=10.
-pub(crate) const RAW_CKPT_VERSION: u32 = 11;
 
 /// resume 元 checkpoint を書き出した run の識別情報 (header に記録が無い項目は `None`)。
 /// `lineage.parent_id` と、resume した run が続きか派生かの判定に使う。
@@ -142,8 +89,118 @@ pub(crate) struct ResumeProducer {
     pub(crate) recipe_fingerprint: Option<u64>,
 }
 
-#[cfg(feature = "gpu")]
 impl RawCkptHeader {
+    #[cfg(any(feature = "gpu", test))]
+    pub(crate) fn validate_adam_bias_correction(&self, requested: bool) -> std::io::Result<()> {
+        if self.adam_bias_correction != requested {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "--adam-bias-correction mismatch: checkpoint={}, requested={requested}",
+                    self.adam_bias_correction
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepare_optimizer_state(
+        &mut self,
+        path: &Path,
+        groups: &mut [RawCkptGroup],
+        optimizer: OptimizerKind,
+        transfer_radam_momentum: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if transfer_radam_momentum {
+            if self.sgd || optimizer != OptimizerKind::Sgd {
+                return Err(invalid_data(
+                    "--transfer-radam-momentum requires a RAdam checkpoint and --optimizer sgd"
+                        .to_string(),
+                ));
+            }
+            if self.version != PARTIAL_THREAT_RADAM_CKPT_VERSION {
+                self.check_radam_producer(path)?;
+            }
+            // RAdam's m is a normalized gradient EMA, which SGD reads as (1 - beta1)
+            // times its momentum buffer, so m carries over even if the two runs use
+            // different beta1 values.
+            for (_, _, variance, slow) in groups {
+                variance.fill(0.0);
+                slow.fill(0.0);
+            }
+            self.step_count = 0;
+            self.lr_horizon = None;
+            self.lr_total_steps = None;
+        } else if self.version == PARTIAL_THREAT_RADAM_CKPT_VERSION
+            && optimizer != OptimizerKind::RAdam
+        {
+            return Err(invalid_data(
+                "Version 15 compact checkpoints require --optimizer radam for resume; to start SGD, use --optimizer sgd with --transfer-radam-momentum"
+                    .to_string(),
+            ));
+        } else if self.sgd != (optimizer == OptimizerKind::Sgd) {
+            return Err(invalid_data(
+                "SGD checkpoints require --optimizer sgd; to start SGD from a RAdam checkpoint, use --transfer-radam-momentum"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_radam_producer(&self, checkpoint: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        let missing_metadata = |path: Option<&Path>| {
+            if self.version != PARTIAL_THREAT_CKPT_VERSION {
+                return Ok(());
+            }
+            let error = std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "--transfer-radam-momentum requires producer metadata identifying RAdam for a version 13 compact checkpoint",
+            );
+            Err(match path {
+                Some(path) => nnue_train::artifact::path_error(path, error).into(),
+                None => error.into(),
+            })
+        };
+        let Some(run_id) = self.producer_run_id.as_deref() else {
+            return missing_metadata(None);
+        };
+        let run_path = Path::new(run_id);
+        if !run_path
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err(invalid_data(
+                "invalid checkpoint producer run id".to_string(),
+            ));
+        }
+        let checkpoint = checkpoint
+            .canonicalize()
+            .map_err(|error| nnue_train::artifact::path_error(checkpoint, error))?;
+        let Some(directory) = checkpoint.ancestors().nth(run_path.components().count()) else {
+            return missing_metadata(None);
+        };
+        let metadata = directory.join("experiments").join(format!("{run_id}.json"));
+        let file = match nnue_train::artifact::open(&metadata) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return missing_metadata(Some(&metadata));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let experiment: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(file))
+            .map_err(|error| nnue_train::artifact::path_error(&metadata, error.into()))?;
+        if experiment["id"].as_str() != Some(run_id)
+            || experiment["params"]["optimizer"].as_str() != Some("radam")
+        {
+            return Err(invalid_data(format!(
+                "RAdam source checkpoint optimizer could not be verified from {}",
+                metadata.display()
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "gpu")]
     pub(crate) fn producer(&self) -> ResumeProducer {
         ResumeProducer {
             run_id: self.producer_run_id.clone(),
@@ -153,12 +210,7 @@ impl RawCkptHeader {
     }
 }
 
-/// `*.ckpt` の producer run id のバイト数上限。run id は `{net_id}-{時刻}-{pid}`
-/// 程度で高々数十バイト。破損 file の巨大な length 値で過大確保しないための上限。
-pub(crate) const MAX_RUN_ID_BYTES: usize = 256;
-
 /// raw checkpoint 1 group 分の host buffer (`w`, `m`, `v`, `slow` の f32 Vec、`grad` は含めない)。
-#[cfg(feature = "gpu")]
 pub(crate) type RawCkptGroup = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
 
 /// LayerStack の `load_raw_checkpoint` の戻り値: `(完了 superbatch, producer の識別情報,
@@ -266,46 +318,11 @@ pub(crate) const fn layerstack_topology_with_psqt(
     ]
 }
 
-/// raw checkpoint header の arch identity 部 (write / read 双方の引数)。feature
-/// set・arch 種別・FT 出力次元・topology 次元列をまとめて持つ。
-pub(crate) struct RawCkptArch<'a> {
-    /// 入力 feature set (canonical 名 / `ft_in` / `max_active` の源)。
-    pub(crate) feature_set: FeatureSetSpec,
-    /// network アーキ種別。
-    pub(crate) arch_kind: ArchKind,
-    /// LayerStack の bucket 算出方式。bucket 概念を持たないアーキでは `None`。
-    pub(crate) bucket_mode: Option<&'a str>,
-    /// FT 出力次元 (feature set header の `ft_out` 欄に書く値)。
-    pub(crate) ft_out: u64,
-    /// arch 固有の層次元列 (v4 topology header)。
-    pub(crate) topology: &'a [u64],
-}
-
-/// raw checkpoint header の arch identity 以外の metadata。
-/// [`save_raw_checkpoint_file`] が [`RawCkptArch`] と並べて受け取る。
-#[derive(Clone, Copy)]
-pub(crate) struct RawCkptMeta<'a> {
-    pub(crate) qat_dense: bool,
-    /// この checkpoint を書き出す run の experiment.json `id` (resume 時の
-    /// `lineage.parent_id` に使う)。空文字列は「未記録」。
-    pub(crate) run_id: &'a str,
-    /// この checkpoint が表す完了 superbatch 番号 (resume はこの +1 から)。
-    pub(crate) superbatch: usize,
-    /// optimizer step counter (ranger では lookahead lerp の周期判定にも使う)。
-    pub(crate) step_count: u64,
-    /// LR-schedule horizon (horizon を持たない schedule では `None`)。
-    pub(crate) lr_horizon: Option<usize>,
-    /// Simple の export に使う実効 evaluation scale。LayerStack は `None`。
-    pub(crate) fv_scale: Option<i32>,
-    /// この checkpoint を書き出す run の net id。空文字列は「未記録」。
-    pub(crate) net_id: &'a str,
-    /// この checkpoint を書き出す run のレシピの指紋。実験ログが無ければ `None`。
-    pub(crate) recipe_fingerprint: Option<u64>,
-}
-
 /// `read_raw_ckpt_header` が返す raw checkpoint header の解析結果。
 #[derive(Debug)]
 pub(crate) struct RawCkptHeader {
+    version: u32,
+    pub(crate) sgd: bool,
     pub(crate) qat_dense: bool,
     /// この checkpoint が表す完了 superbatch 番号。
     pub(crate) superbatch: usize,
@@ -318,73 +335,21 @@ pub(crate) struct RawCkptHeader {
     /// LR-schedule horizon (version 5+ かつ horizon を持つ schedule なら `Some`)。
     /// version 1..=4 や horizon を持たない schedule では `None`。
     pub(crate) lr_horizon: Option<usize>,
+    pub(crate) qat_warmup_steps: Option<u64>,
+    pub(crate) lr_total_steps: Option<u64>,
+    #[cfg(any(feature = "gpu", test))]
+    pub(crate) adam_bias_correction: bool,
     /// Simple の実効 evaluation scale。version 1..=8 または未記録なら `None`。
     pub(crate) fv_scale: Option<i32>,
+    pub(crate) king_virtual_lr_mult: f32,
     /// producer run の net id (version 11+ かつ記録ありなら `Some`)。
     pub(crate) producer_net_id: Option<String>,
     /// producer run のレシピの指紋 (version 11+ かつ記録ありなら `Some`)。
     pub(crate) producer_recipe_fingerprint: Option<u64>,
 }
 
-/// raw checkpoint の header (magic 〜 num_groups、group 本体の手前まで) を書く。
-/// 常に最新 [`RAW_CKPT_VERSION`] で書き出す。
-pub(crate) fn write_raw_ckpt_header<W: Write>(
-    w: &mut W,
-    arch: &RawCkptArch,
-    meta: &RawCkptMeta,
-    num_groups: u64,
-) -> std::io::Result<()> {
-    w.write_all(&RAW_CKPT_MAGIC)?;
-    w.write_all(&RAW_CKPT_VERSION.to_le_bytes())?;
-    // feature set header (v2+): canonical 名 + 次元 3 値。
-    let fs_name = arch.feature_set.canonical_name();
-    w.write_all(&(fs_name.len() as u32).to_le_bytes())?;
-    w.write_all(fs_name.as_bytes())?;
-    w.write_all(&(arch.feature_set.train_ft_in() as u64).to_le_bytes())?;
-    w.write_all(&arch.ft_out.to_le_bytes())?;
-    w.write_all(&(arch.feature_set.max_active() as u64).to_le_bytes())?;
-    // FT factorizer flag (v6+)。
-    w.write_all(&[arch.feature_set.ft_factorize() as u8])?;
-    // feature mapping hash (v7+)。
-    w.write_all(&arch.feature_set.feature_hash().to_le_bytes())?;
-    // producer run id (v3+)。
-    w.write_all(&(meta.run_id.len() as u32).to_le_bytes())?;
-    w.write_all(meta.run_id.as_bytes())?;
-    // arch_kind + topology header (v4+)。
-    let arch_name = arch.arch_kind.canonical_name();
-    w.write_all(&(arch_name.len() as u32).to_le_bytes())?;
-    w.write_all(arch_name.as_bytes())?;
-    // bucket mode (v8+)。bucket 概念を持たないアーキは空文字列。
-    let bucket_mode = arch.bucket_mode.unwrap_or("");
-    w.write_all(&(bucket_mode.len() as u32).to_le_bytes())?;
-    w.write_all(bucket_mode.as_bytes())?;
-    w.write_all(&(arch.topology.len() as u64).to_le_bytes())?;
-    for &dim in arch.topology {
-        w.write_all(&dim.to_le_bytes())?;
-    }
-    w.write_all(&(meta.superbatch as u64).to_le_bytes())?;
-    w.write_all(&meta.step_count.to_le_bytes())?;
-    // LR-schedule horizon (v5+)。0 = horizon 無し (step / constant / drop)。
-    w.write_all(&(meta.lr_horizon.unwrap_or(0) as u64).to_le_bytes())?;
-    // Simple evaluation scale (v9+)。0 = 未記録。
-    w.write_all(&meta.fv_scale.unwrap_or(0).to_le_bytes())?;
-    w.write_all(&u32::from(meta.qat_dense).to_le_bytes())?;
-    // producer net id + recipe fingerprint (v11+)。過長な net id は lineage の判定材料に
-    // すぎないので、埋め込みを省略して保存は続ける。
-    let net_id = if meta.net_id.len() > MAX_RUN_ID_BYTES {
-        ""
-    } else {
-        meta.net_id
-    };
-    w.write_all(&(net_id.len() as u32).to_le_bytes())?;
-    w.write_all(net_id.as_bytes())?;
-    w.write_all(&meta.recipe_fingerprint.unwrap_or(0).to_le_bytes())?;
-    w.write_all(&num_groups.to_le_bytes())?;
-    Ok(())
-}
-
 /// raw checkpoint の header を読み、`expected` の arch identity と照合する。
-/// version 1..=10 を受理し、不一致 / 破損は `InvalidData` で reject する。
+/// 対応する形式は `RAW_CKPT_VERSION` を参照。不一致や破損は `InvalidData` になる。
 ///
 /// version 1..=3 は arch-kind header を持たず暗黙に `layerstack`。version 4 は
 /// arch_kind 名と topology 次元列を `expected` と照合する。version 5 は
@@ -396,61 +361,28 @@ pub(crate) fn read_raw_ckpt_header<R: std::io::Read>(
     r: &mut R,
     expected: &RawCkptArch,
 ) -> Result<RawCkptHeader, Box<dyn std::error::Error>> {
-    let mut magic = [0u8; 4];
-    read_exact_or_invalid(r, &mut magic, "magic")?;
-    if magic != RAW_CKPT_MAGIC {
+    let mut reader = RawCkptReader::new(r, RawCkptReadMode::Resume)?;
+    if reader.ft_qa() != expected.ft_qa {
         return Err(invalid_data(format!(
-            "raw checkpoint magic mismatch: got {magic:?}, want {RAW_CKPT_MAGIC:?}"
+            "checkpoint FT scale is {}, but --ft-qa is {}",
+            reader.ft_qa().scale(),
+            expected.ft_qa.scale(),
         )));
     }
-    let mut buf4 = [0u8; 4];
-    read_exact_or_invalid(r, &mut buf4, "version")?;
-    let version = u32::from_le_bytes(buf4);
-    if version == 0 || version > RAW_CKPT_VERSION {
-        return Err(invalid_data(format!(
-            "raw checkpoint version {version} is not supported \
-             (this build reads 1..={RAW_CKPT_VERSION})"
-        )));
-    }
-    let mut buf8 = [0u8; 8];
+    let version = reader.version();
     let want_name = expected.feature_set.canonical_name();
 
-    // feature set header は version 2+。version 1 は header 無しで halfka-hm-merged 固定。
-    if version >= 2 {
-        read_exact_or_invalid(r, &mut buf4, "feature set name length")?;
-        let fs_name_len = u32::from_le_bytes(buf4) as usize;
-        if fs_name_len > 256 {
-            return Err(invalid_data(format!(
-                "raw checkpoint feature set name length {fs_name_len} is implausible (max 256)"
-            )));
+    if let Some(features) = reader.features()? {
+        let fs_name = features.name;
+        let ckpt_ft_in = features.train_ft_in;
+        let ckpt_ft_out = features.ft_out;
+        let ckpt_max_active = features.max_active;
+        let ckpt_ft_factorize = features.ft_factorize;
+        let ckpt_feature_hash = features.feature_hash;
+        let width = features.threat_width.unwrap_or(expected.ft_out);
+        if width != expected.feature_set.threat_width(expected.ft_out as usize) as u64 {
+            return Err(invalid_data("raw checkpoint Threat width mismatch".into()));
         }
-        let mut fs_name_bytes = vec![0u8; fs_name_len];
-        read_exact_or_invalid(r, &mut fs_name_bytes, "feature set name")?;
-        let fs_name = String::from_utf8(fs_name_bytes).map_err(|_| {
-            invalid_data("raw checkpoint feature set name is not valid UTF-8".to_string())
-        })?;
-        read_exact_or_invalid(r, &mut buf8, "ft_in")?;
-        let ckpt_ft_in = u64::from_le_bytes(buf8);
-        read_exact_or_invalid(r, &mut buf8, "ft_out")?;
-        let ckpt_ft_out = u64::from_le_bytes(buf8);
-        read_exact_or_invalid(r, &mut buf8, "max_active")?;
-        let ckpt_max_active = u64::from_le_bytes(buf8);
-        // FT factorizer flag は version 6+。旧版は factorizer 以前の checkpoint
-        // なので false 扱い (factorize 有効側との不一致は下の照合で reject)。
-        let ckpt_ft_factorize = if version >= 6 {
-            let mut buf1 = [0u8; 1];
-            read_exact_or_invalid(r, &mut buf1, "ft_factorize flag")?;
-            buf1[0] != 0
-        } else {
-            false
-        };
-        let ckpt_feature_hash = if version >= 7 {
-            read_exact_or_invalid(r, &mut buf4, "feature hash")?;
-            Some(u32::from_le_bytes(buf4))
-        } else {
-            None
-        };
-
         let want = expected.feature_set;
         if fs_name != want_name {
             return Err(invalid_data(format!(
@@ -472,7 +404,7 @@ pub(crate) fn read_raw_ckpt_header<R: std::io::Read>(
             if ckpt_feature_hash != want_feature_hash {
                 return Err(invalid_data(format!(
                     "raw checkpoint feature hash mismatch: got {ckpt_feature_hash:#010x}, \
-                     want {want_feature_hash:#010x} (effect bucket config / threat profile mismatch)"
+                     want {want_feature_hash:#010x} (effect bucket config / threat profile / --threat-defended mismatch)"
                 )));
             }
         } else if want.effect_bucket_config().is_some() {
@@ -482,8 +414,37 @@ pub(crate) fn read_raw_ckpt_header<R: std::io::Read>(
             ));
         }
         if ckpt_ft_in != want.train_ft_in() as u64 {
+            let other = if want.threat_square_factorize() {
+                let plain = want
+                    .without_ft_factorize()
+                    .with_ft_factorize_mode(want.ft_factorize_mode());
+                Some(if want.king_relative_factorize() {
+                    plain.with_king_relative_factorize()
+                } else if want.king_region_factorize() {
+                    plain.with_king_region_factorize()
+                } else {
+                    plain
+                })
+            } else if want.ft_factorize() && want.threat_profile().is_some() {
+                Some(want.with_threat_square_factorize())
+            } else {
+                None
+            };
+            let region_rows = (2 * want.piece_inputs()) as u64;
+            let hint = match other {
+                _ if want.feature_set() == shogi_features::FeatureSet::HalfKaHmMerged
+                    && want.threat_profile().is_some()
+                    && ckpt_ft_in.abs_diff(want.train_ft_in() as u64) == region_rows =>
+                {
+                    " (the checkpoint and the command line differ in --king-region-factorize)"
+                }
+                Some(other) if ckpt_ft_in == other.train_ft_in() as u64 => {
+                    " (the checkpoint and the command line differ in --threat-square-factorize)"
+                }
+                _ => "",
+            };
             return Err(invalid_data(format!(
-                "raw checkpoint ft_in mismatch: got {ckpt_ft_in}, want {}",
+                "raw checkpoint ft_in mismatch: got {ckpt_ft_in}, want {}{hint}",
                 want.train_ft_in()
             )));
         }
@@ -501,7 +462,13 @@ pub(crate) fn read_raw_ckpt_header<R: std::io::Read>(
         // ないため値で受理する。
         let legacy_factorized_max_active =
             want.ft_factorize() && ckpt_max_active == 2 * want.max_active() as u64;
-        if ckpt_max_active != want.max_active() as u64 && !legacy_factorized_max_active {
+        // Threat's sparse input capacity can grow without changing any checkpoint tensors.
+        let legacy_threat_max_active = want.threat_profile().is_some()
+            && ckpt_max_active == (want.feature_set().spec().max_active() + 128) as u64;
+        if ckpt_max_active != want.max_active() as u64
+            && !legacy_factorized_max_active
+            && !legacy_threat_max_active
+        {
             return Err(invalid_data(format!(
                 "raw checkpoint max_active mismatch: got {ckpt_max_active}, want {}",
                 want.max_active()
@@ -519,44 +486,9 @@ pub(crate) fn read_raw_ckpt_header<R: std::io::Read>(
         )));
     }
 
-    // producer run id は version 3+。長さ 0 も「未記録」扱いで `None`。
-    let producer_run_id: Option<String> = if version >= 3 {
-        read_exact_or_invalid(r, &mut buf4, "producer run id length")?;
-        let run_id_len = u32::from_le_bytes(buf4) as usize;
-        if run_id_len > MAX_RUN_ID_BYTES {
-            return Err(invalid_data(format!(
-                "raw checkpoint producer run id length {run_id_len} is implausible \
-                 (max {MAX_RUN_ID_BYTES})"
-            )));
-        }
-        if run_id_len == 0 {
-            None
-        } else {
-            let mut run_id_bytes = vec![0u8; run_id_len];
-            read_exact_or_invalid(r, &mut run_id_bytes, "producer run id")?;
-            Some(String::from_utf8(run_id_bytes).map_err(|_| {
-                invalid_data("raw checkpoint producer run id is not valid UTF-8".to_string())
-            })?)
-        }
-    } else {
-        None
-    };
+    let producer_run_id = reader.producer_run_id()?;
 
-    // arch_kind + topology header は version 4+。version 1..=3 は arch-kind header
-    // を持たず、Simple アーキが存在しなかった時代の checkpoint なので暗黙に layerstack。
-    if version >= 4 {
-        read_exact_or_invalid(r, &mut buf4, "arch kind name length")?;
-        let arch_name_len = u32::from_le_bytes(buf4) as usize;
-        if arch_name_len > 256 {
-            return Err(invalid_data(format!(
-                "raw checkpoint arch kind name length {arch_name_len} is implausible (max 256)"
-            )));
-        }
-        let mut arch_name_bytes = vec![0u8; arch_name_len];
-        read_exact_or_invalid(r, &mut arch_name_bytes, "arch kind name")?;
-        let arch_name = String::from_utf8(arch_name_bytes).map_err(|_| {
-            invalid_data("raw checkpoint arch kind name is not valid UTF-8".to_string())
-        })?;
+    if let Some(arch_name) = reader.arch_name()? {
         let ckpt_arch = ArchKind::from_canonical_name(&arch_name).ok_or_else(|| {
             invalid_data(format!(
                 "raw checkpoint has unknown arch kind '{arch_name}'"
@@ -570,25 +502,12 @@ pub(crate) fn read_raw_ckpt_header<R: std::io::Read>(
                 expected.arch_kind.canonical_name()
             )));
         }
-        let ckpt_bucket_mode = if version >= 8 {
-            read_exact_or_invalid(r, &mut buf4, "bucket mode name length")?;
-            let bucket_mode_len = u32::from_le_bytes(buf4) as usize;
-            if bucket_mode_len > 256 {
-                return Err(invalid_data(format!(
-                    "raw checkpoint bucket mode name length {bucket_mode_len} is implausible (max 256)"
-                )));
-            }
-            let mut bucket_mode_bytes = vec![0u8; bucket_mode_len];
-            read_exact_or_invalid(r, &mut bucket_mode_bytes, "bucket mode name")?;
-            let bucket_mode = String::from_utf8(bucket_mode_bytes).map_err(|_| {
-                invalid_data("raw checkpoint bucket mode name is not valid UTF-8".to_string())
-            })?;
+        let ckpt_bucket_mode = if let Some(bucket_mode) = reader.bucket_mode()? {
             // 旧名 alias で書かれた checkpoint も canonical 名の checkpoint と同じ
             // mode として照合する。未知の mode 名は正規化せずそのまま比較に回し、
             // 下の不一致エラーで surface させる。
             (!bucket_mode.is_empty()).then(|| {
-                BucketMode::parse(&bucket_mode)
-                    .map_or(bucket_mode, |(mode, _)| mode.canonical_name().to_string())
+                BucketMode::parse(&bucket_mode).map_or(bucket_mode, |(mode, _)| mode.identity())
             })
         } else if ckpt_arch == ArchKind::LayerStack {
             // bucket-mode header を持たない version の LayerStack は、当時唯一の
@@ -609,8 +528,14 @@ pub(crate) fn read_raw_ckpt_header<R: std::io::Read>(
                 expected.arch_kind.canonical_name()
             )));
         }
-        read_exact_or_invalid(r, &mut buf8, "topology dim count")?;
-        let topo_count = u64::from_le_bytes(buf8);
+        let topo_count = reader.topology_count()?;
+        if expected.arch_kind == ArchKind::LayerStack
+            && (topo_count == 6) != (expected.topology.len() == 6)
+        {
+            return Err(invalid_data(
+                "raw checkpoint LayerStack head mismatch".into(),
+            ));
+        }
         if topo_count != expected.topology.len() as u64 {
             return Err(invalid_data(format!(
                 "raw checkpoint topology dim count {topo_count} != expected {}",
@@ -618,8 +543,7 @@ pub(crate) fn read_raw_ckpt_header<R: std::io::Read>(
             )));
         }
         for (i, &want_dim) in expected.topology.iter().enumerate() {
-            read_exact_or_invalid(r, &mut buf8, "topology dim")?;
-            let got = u64::from_le_bytes(buf8);
+            let got = reader.topology_dim()?;
             if got != want_dim {
                 return Err(invalid_data(format!(
                     "raw checkpoint topology dim {i} mismatch: got {got}, want {want_dim} \
@@ -633,6 +557,10 @@ pub(crate) fn read_raw_ckpt_header<R: std::io::Read>(
              always 'layerstack', requested '{}' (cannot resume across architectures)",
             expected.arch_kind.canonical_name()
         )));
+    } else if expected.topology.len() == 6 {
+        return Err(invalid_data(
+            "raw checkpoint LayerStack head mismatch".into(),
+        ));
     } else if expected.bucket_mode != Some(BucketMode::ProgressKpAbs.canonical_name()) {
         return Err(invalid_data(format!(
             "checkpoint bucket mode '{}' does not match --bucket-mode '{}'",
@@ -641,93 +569,57 @@ pub(crate) fn read_raw_ckpt_header<R: std::io::Read>(
         )));
     }
 
-    read_exact_or_invalid(r, &mut buf8, "superbatch")?;
-    let superbatch_u64 = u64::from_le_bytes(buf8);
+    let superbatch_u64 = reader.superbatch()?;
     let superbatch: usize = superbatch_u64.try_into().map_err(|_| {
         invalid_data(format!(
             "raw checkpoint superbatch {superbatch_u64} exceeds usize::MAX"
         ))
     })?;
-    read_exact_or_invalid(r, &mut buf8, "step_count")?;
-    let step_count = u64::from_le_bytes(buf8);
-
-    // LR-schedule horizon は version 5+。0 は「horizon 未記録」扱いで `None`。
-    let lr_horizon: Option<usize> = if version >= 5 {
-        read_exact_or_invalid(r, &mut buf8, "lr_horizon")?;
-        let horizon_u64 = u64::from_le_bytes(buf8);
-        if horizon_u64 == 0 {
-            None
-        } else {
-            Some(horizon_u64.try_into().map_err(|_| {
+    let step_count = reader.step_count()?;
+    let lr_horizon = reader
+        .lr_horizon()?
+        .map(|horizon| {
+            usize::try_from(horizon).map_err(|_| {
                 invalid_data(format!(
-                    "raw checkpoint lr_horizon {horizon_u64} exceeds usize::MAX"
+                    "raw checkpoint lr_horizon {horizon} exceeds usize::MAX"
                 ))
-            })?)
-        }
-    } else {
-        None
-    };
+            })
+        })
+        .transpose()?;
 
-    // Simple evaluation scale は version 9+。0 は「未記録」扱いで `None`。
-    let fv_scale = if version >= 9 {
-        read_exact_or_invalid(r, &mut buf4, "fv_scale")?;
-        let value = i32::from_le_bytes(buf4);
-        if value < 0 {
-            return Err(invalid_data(format!(
-                "raw checkpoint fv_scale {value} is invalid (must be non-negative)"
-            )));
-        }
-        (value != 0).then_some(value)
-    } else {
-        None
-    };
+    let fv_scale = reader.fv_scale()?;
+    if let Some(value) = fv_scale.filter(|&value| value < 0) {
+        return Err(invalid_data(format!(
+            "raw checkpoint fv_scale {value} is invalid (must be non-negative)"
+        )));
+    }
 
-    let qat_dense = if version >= 10 {
-        read_exact_or_invalid(r, &mut buf4, "QAT mode")?;
-        match u32::from_le_bytes(buf4) {
-            0 => false,
-            1 if expected.arch_kind == ArchKind::LayerStack => true,
-            value => return Err(invalid_data(format!("unsupported QAT mode {value}"))),
-        }
-    } else {
-        false
-    };
+    let flags = reader.qat_flags()?;
+    let qat_dense = nnue_train::raw_checkpoint::decode_qat_flags(flags)
+        .filter(|_| flags == 0 || expected.arch_kind == ArchKind::LayerStack)
+        .ok_or_else(|| invalid_data(format!("unsupported QAT mode {flags}")))?;
 
-    // producer net id + recipe fingerprint は version 11+。空 / 0 は「未記録」で `None`。
-    let (producer_net_id, producer_recipe_fingerprint) = if version >= 11 {
-        read_exact_or_invalid(r, &mut buf4, "producer net id length")?;
-        let net_id_len = u32::from_le_bytes(buf4) as usize;
-        if net_id_len > MAX_RUN_ID_BYTES {
-            return Err(invalid_data(format!(
-                "raw checkpoint producer net id length {net_id_len} is implausible \
-                 (max {MAX_RUN_ID_BYTES})"
-            )));
-        }
-        let mut net_id_bytes = vec![0u8; net_id_len];
-        read_exact_or_invalid(r, &mut net_id_bytes, "producer net id")?;
-        let net_id = String::from_utf8(net_id_bytes).map_err(|_| {
-            invalid_data("raw checkpoint producer net id is not valid UTF-8".to_string())
-        })?;
-        read_exact_or_invalid(r, &mut buf8, "recipe fingerprint")?;
-        let fingerprint = u64::from_le_bytes(buf8);
-        (
-            (!net_id.is_empty()).then_some(net_id),
-            (fingerprint != 0).then_some(fingerprint),
-        )
-    } else {
-        (None, None)
-    };
-    read_exact_or_invalid(r, &mut buf8, "num_groups")?;
-    let num_groups = u64::from_le_bytes(buf8);
+    let (producer_net_id, producer_recipe_fingerprint) = reader.producer_recipe()?;
+    let num_groups = reader.group_count()?;
 
     Ok(RawCkptHeader {
+        version,
+        sgd: matches!(
+            version,
+            SGD_CHECKPOINT_VERSION | PARTIAL_THREAT_SGD_CKPT_VERSION
+        ),
         qat_dense,
         superbatch,
         step_count,
         num_groups,
         producer_run_id,
         lr_horizon,
+        qat_warmup_steps: reader.qat_warmup_steps(),
+        lr_total_steps: reader.lr_total_steps(),
+        #[cfg(any(feature = "gpu", test))]
+        adam_bias_correction: reader.adam_bias_correction(),
         fv_scale,
+        king_virtual_lr_mult: reader.king_virtual_lr_mult(),
         producer_net_id,
         producer_recipe_fingerprint,
     })
@@ -770,7 +662,8 @@ pub(crate) fn save_raw_checkpoint_file(
 
     nnue_train::artifact::write_atomic(path, |w| -> Result<(), Box<dyn std::error::Error>> {
         let header_meta = RawCkptMeta { run_id, ..*meta };
-        write_raw_ckpt_header(w, arch, &header_meta, groups.len() as u64)?;
+        write_raw_ckpt_header(w, arch, &header_meta, groups.len() as u64)
+            .map_err(|error| nnue_train::artifact::path_error(path, error))?;
         for g in groups {
             let (w_host, m_host, v_host, slow_host) = g.to_host(stream)?;
             // 念のため device buffer の要素数を arch 期待値と照合 (内部整合性)。
@@ -788,11 +681,8 @@ pub(crate) fn save_raw_checkpoint_file(
                     .into());
                 }
             }
-            w.write_all(&(g.len as u64).to_le_bytes())?;
-            write_f32_slice(w, &w_host)?;
-            write_f32_slice(w, &m_host)?;
-            write_f32_slice(w, &v_host)?;
-            write_f32_slice(w, &slow_host)?;
+            write_raw_ckpt_group(w, [&w_host, &m_host, &v_host, &slow_host])
+                .map_err(|error| nnue_train::artifact::path_error(path, error))?;
         }
         Ok(())
     })
@@ -804,14 +694,19 @@ pub(crate) fn save_raw_checkpoint_file(
 /// reject する。全 group を読み切ってから返すので、caller は読み途中の失敗で
 /// device 側が中途半端な state になる心配なく upload できる (trailing garbage は
 /// 許容、足りないのは `read_exact` が弾く)。
-#[cfg(feature = "gpu")]
 pub(crate) fn load_raw_checkpoint_file(
     path: &Path,
     expected_arch: &RawCkptArch,
     expected_groups: &[(&'static str, usize)],
 ) -> Result<(RawCkptHeader, Vec<RawCkptGroup>), Box<dyn std::error::Error>> {
-    let mut r = std::io::BufReader::new(std::fs::File::open(path)?);
-    let header = read_raw_ckpt_header(&mut r, expected_arch)?;
+    let mut r = std::io::BufReader::new(nnue_train::artifact::open(path)?);
+    let context = |error: Box<dyn std::error::Error>| -> Box<dyn std::error::Error> {
+        match error.downcast::<std::io::Error>() {
+            Ok(error) => nnue_train::artifact::path_error(path, *error).into(),
+            Err(error) => error,
+        }
+    };
+    let header = read_raw_ckpt_header(&mut r, expected_arch).map_err(context)?;
     if header.num_groups != expected_groups.len() as u64 {
         return Err(invalid_data(format!(
             "raw checkpoint num_groups {} != expected {}; for LayerStack, check whether \
@@ -822,22 +717,20 @@ pub(crate) fn load_raw_checkpoint_file(
     }
     let mut groups = Vec::with_capacity(expected_groups.len());
     for &(name, expected_len) in expected_groups {
-        groups.push(read_raw_ckpt_group(&mut r, name, expected_len)?);
+        groups.push(read_raw_ckpt_group(&mut r, name, expected_len).map_err(context)?);
     }
     Ok((header, groups))
 }
 
 /// 1 group 分 (len + w/m/v/slow の f32 × len) を読む。file 記載 `len` と
 /// `expected_len` の不一致 / `u64 → usize` overflow は `InvalidData` で reject。
-#[cfg(feature = "gpu")]
 fn read_raw_ckpt_group<R: std::io::Read>(
     r: &mut R,
     name: &str,
     expected_len: usize,
 ) -> Result<RawCkptGroup, Box<dyn std::error::Error>> {
-    let mut buf8 = [0u8; 8];
-    read_exact_or_invalid(r, &mut buf8, &format!("group {name} len"))?;
-    let len_u64 = u64::from_le_bytes(buf8);
+    let len_u64 =
+        read_raw_ckpt_group_len(r, RawCkptReadMode::Resume, &format!("group {name} len"))?;
     let len: usize = len_u64.try_into().map_err(|_| {
         invalid_data(format!(
             "raw checkpoint group {name} len {len_u64} exceeds usize::MAX"
@@ -862,20 +755,6 @@ pub(crate) fn invalid_data(msg: String) -> Box<dyn std::error::Error> {
     Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, msg))
 }
 
-/// f32 slice を little-endian で `w` に書き出す (`bytemuck` 不使用、依存を増やさない)。
-pub(crate) fn write_f32_slice<W: std::io::Write>(w: &mut W, data: &[f32]) -> std::io::Result<()> {
-    let mut bytes = vec![0_u8; data.len().min(F32_IO_CHUNK_BYTES / 4) * 4];
-    for chunk in data.chunks(F32_IO_CHUNK_BYTES / 4) {
-        for (&value, dest) in chunk.iter().zip(bytes.chunks_exact_mut(4)) {
-            dest.copy_from_slice(&value.to_le_bytes());
-        }
-        w.write_all(&bytes[..chunk.len() * 4])?;
-    }
-    Ok(())
-}
-
-const F32_IO_CHUNK_BYTES: usize = 4 * 1024 * 1024;
-
 /// `r.read_exact(buf)` を呼び、`UnexpectedEof` (= file が途中で切れている、破損 / 部分書き)
 /// を `InvalidData` + context message に正規化する。raw checkpoint の robustness contract
 /// 「malformed input は全部 `InvalidData`、panic しない」を満たすため、`load_raw_checkpoint`
@@ -885,16 +764,7 @@ pub(crate) fn read_exact_or_invalid<R: std::io::Read>(
     buf: &mut [u8],
     what: &str,
 ) -> std::io::Result<()> {
-    r.read_exact(buf).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::UnexpectedEof {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("raw checkpoint truncated while reading {what}"),
-            )
-        } else {
-            e
-        }
-    })
+    read_raw_ckpt_exact(r, buf, RawCkptReadMode::Resume, what)
 }
 
 /// little-endian f32 を `n` 個読み、`io::Result` を返す。`what` は短読み

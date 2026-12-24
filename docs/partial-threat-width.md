@@ -1,0 +1,187 @@
+# Partial Threat width
+
+LayerStack training can keep the piece feature transformer at its full output width while giving Threat rows fewer columns:
+
+```text
+nnue-train --data /path/to/train.psv --output /path/to/run layerstack --layerstack-head split-skip --ft-out 1536 --threat-profile full --threat-width 512
+```
+
+Use the normal training data, output and schedule options for your run. `--threat-width` is a LayerStack option, requires a Threat profile and accepts a positive even number no larger than `--ft-out`. Omitting it uses the full FT output width. An explicit full width has the same training and artifact layout as omission. `--threat-square-factorize` and `--ft-i8-clamp` use the packed layout below at full width too; files are unchanged. `experiment.json` records a partial width as `params.threat_width`; the field is omitted for full width.
+
+## Defended targets
+
+LayerStack accepts `--threat-defended` with `--threat-profile cross-side`. It uses the
+same Threat edges and splits their 96,320 rows into two banks. Add 96,320 to the
+Threat-local index in both perspectives when a piece of the target's color,
+including the king, attacks the target square with the current board occupancy.
+The base features and the number of active indices are unchanged. Training-only
+Threat factors are allocated per bank.
+
+The exported architecture contains `Threat=192640`, `ThreatProfile=10` and
+`ThreatDefended=1`. The feature hash is the CrossSide hash XOR the FNV-1a 32-bit
+hash of `threat-defended`. The stream retains its existing layout, with 192,640
+Threat rows. Without the flag, the CrossSide header and row layout stay the same.
+The run records the flag as `params.threat_defended` in `experiment.json`. When
+loading weights for training or evaluation, choose the same setting as the file.
+
+
+For FT output width L and Threat width T, compact Threat column j maps to FT column j for j < T/2, and to L/2 + j - T/2 otherwise. Thus each pairwise half receives its first T/2 Threat columns. Piece rows and FT bias retain width L. Feature indexing, Threat profile, quantization scale and PSQT behavior are unchanged.
+
+The training matrix is packed as `[piece real × L, Threat real × T, piece virtual × L, Threat virtual × T]`. Virtual rows exist only with the FT factorizer; the Threat virtual block holds the threat-pair rows followed, with `--threat-square-factorize`, by the Threat square rows (see [Training schedules](training-schedule.md#threat-square-factors---threat-square-factorize)). With `--king-region-factorize`, the full-width king-region piece rows follow the Threat virtual block. Optimizer moments and lookahead weights use the same packed layout. Forward reads a packed cache with factorizer contributions folded once after each optimizer step and after checkpoint loading. FP16 weight mode rounds the folded weight to FP16 before caching; the compact cache stores those rounded values as FP32. FP16 outputs and optimizer states are supported. Native forward groups positions by king bucket and loads four columns together when both widths are divisible by eight. The native fused optimizer updates the packed piece and Threat blocks with their respective row widths when the Threat width is divisible by eight and the FT width is divisible by four. Other widths and the cuda-oxide backend use separate optimizer kernels. FT norm reduction partitions rows across the GPU; fused updates accumulate the norms for the following step. Gradient gathering keeps the packed layout. FT precision sampling with `--precision-steps` requires full width.
+
+## Faster training with changed updates
+
+Two options make training faster and also change what the network learns. Both
+are off by default. Compare playing strength before adopting them for a recipe.
+
+- `--ft-grad-keep R` (0.05 to 1) computes FT weight gradients from a random
+  subset of each batch, about the fraction R of its positions. Positions with
+  larger gradients are kept more often, and each kept contribution is divided
+  by its probability, so the expected gradient is unchanged while its variance
+  grows. FT bias gradients still use every position. Start with 0.5. Smaller
+  values add much more variance. Values below 1 require native LayerStack
+  training, turn `--ft-pair-rows auto` off, and cannot be combined with
+  `--freeze-ft` or a positive `--ft-pair-rows`. The default of 1 keeps every
+  position.
+- `--ft-i8-clamp` makes the FT forward pass read an int8 copy of the merged
+  weights, clipped to ±127. The exported weights are clipped the same way. Both
+  start together with FT weight QAT, so nothing changes before
+  `--ft-weight-qat-start-sb`. It requires native LayerStack training,
+  `--ft-weight-qat`, `--ft-qa 255`, `--threat-profile`, `--ft-fp16` and
+  `--ft-fp16-out` (the last two are included in `--all-optim`). Both widths
+  must be divisible by 16, with at most 257 active features per perspective
+  and automatic forward selection.
+
+The gain depends on the GPU and is hidden when reading the training data is the
+bottleneck. Use the same values when resuming a run.
+
+## Sharing FT gradient sums
+
+Usually you can leave both LayerStack speed settings at their defaults.
+`--ft-pair-rows auto` shares gradient sums for up to 1,000 disjoint feature
+pairs only when the trainer automatically chooses tile gather because a column
+tile takes more than half of the GPU's L2 cache (known L2 below 80 MiB).
+The limit is zero otherwise, including when width alone selects tile,
+`TATARA_PARTIAL_GATHER` forces `row`, `interleaved` or `tile`, the Threat width
+is not divisible by eight, or the run only evaluates or rescores positions. The startup log gives the limit and reason.
+
+Pairing requires native CUDA training with trainable FT weights, FP16 FT output
+(`--all-optim` or `--ft-fp16` with `--ft-fp16-out`), partial-width Threat,
+both widths divisible by four and at most 256 active features per perspective.
+Auto disables pairing outside these conditions. Use `--ft-pair-rows 0` to
+disable it or a positive integer to set the limit explicitly.
+
+These recommendations are for FT 1536, Threat 512, 16 buckets and batch size 65536.
+
+| GPU | Automatic gather | Recommended `--ft-pair-rows` |
+| --- | --- | --- |
+| RTX 3080 Ti (6 MiB L2) | Tile | `auto` (resolves to 1000) |
+| RTX 5090 (about 96 MiB L2) | Interleaved | `auto` (resolves to 0) |
+| Other GPUs | Depends on L2 size | `auto`, then compare 0 and 1000 with the steps below |
+
+Leave pairing off when the automatic gather is interleaved, because pairing
+switches it to row gather. Tile gather keeps its layout for real rows and uses
+row gather for pairs. Pairing needs about 60 MiB more GPU memory in this
+configuration. With `auto`, training continues without pairs if that memory is
+not available.
+
+To check your GPU, run four short training jobs with the same data and settings
+and separate output directories. Run `--ft-pair-rows 0` then
+`--ft-pair-rows 1000`, then repeat in reverse order. Compare pos/s from
+superbatch 2 onward. Specify 1000 if it is consistently faster.
+
+LayerStack training also sums bucket gradients for shared L1 parameters by
+default. The TF32 path can combine weights before multiplication.
+`--l1-shared-from-buckets` enables this explicitly and
+`--l1-shared-from-buckets=false` disables it. Both speed settings preserve
+the training objective. Floating-point rounding can differ, especially with
+TF32, so subsequent training can diverge.
+
+The trainer selects pairs from the first training batch, including after resume,
+and trains on that batch normally. It pools co-occurrence counts from both
+perspectives, counting within each perspective. Features and pairs need at
+least eight occurrences. Within each section, pairs are ranked by count times
+row width, with feature IDs breaking ties. Each feature can join one pair.
+Checkpoints and exports contain no pair table. `experiment.json` records the
+resolved limit in `params.ft_pair_rows` and the number selected in
+`results.effective_ft_pair_rows`.
+
+## Quantized export
+
+The LayerStack version remains `0x7AF32F21`. All integers are little endian. The header writer is `LayerStackWeights::write_quantised_header`:
+
+1. Version, u32.
+2. Existing network hash, u32.
+3. Architecture string byte length, u32.
+4. Architecture string bytes.
+5. Number of output buckets, u32.
+6. Existing feature-transform hash, u32.
+
+For partial width only, the architecture string ends with `,ThreatWidth=T`, using a decimal integer. This is the only additional width field; there is no binary width word in the payload. The existing `Threat=<feature count>` and optional `ThreatProfile=<id>` fields retain their meanings. Consumers must validate the width token before interpreting the weight payload. Full width omits the token and retains the existing bytes.
+
+The payload keeps the existing order: compressed FT biases, compressed piece FT weights, optional PSQT, Threat weights, then the existing LayerStack dense layers. A nonzero Threat profile id is still written as u32 immediately before the Threat weights. Threat weights are raw signed i8 in feature-major order, with T consecutive columns per feature. Their scale remains QA=127 and their clamp remains [-127,127]. No Threat bias is added. Full width stores L columns per Threat feature as before.
+
+`eval-sfen` detects `ThreatWidth` from the architecture string and uses the same column mapping. A partial-width file requires an engine reader that understands the token and compact rows.
+
+## Checkpoints
+
+Full-width raw checkpoints use version 11 for Ranger, RAdam, or AdamW and version 12 for SGD. Partial-width raw checkpoints use version 13 for Ranger and AdamW, version 14 for SGD, and version 15 for RAdam. Transferring momentum from a version 13 checkpoint to SGD requires producer metadata identifying RAdam. All partial-width versions add one u64 Threat width immediately after the feature hash and before the producer run id. Other header fields and parameter-group serialization retain their existing order. Resume validates the width and rejects changes of width. Restarting from a quantized file likewise requires the matching profile and `--threat-width`.
+
+## Throughput comparison
+
+Use the same representative small PSV and progress coefficients for both widths. About one to four million PSV records is sufficient; the loader wraps at EOF. Keep other GPU workloads stopped. For an RTX 5090, select the native CUDA target explicitly so Cargo also replaces any artifacts built without GPU detection:
+
+```bash
+TATARA_CUDA_COMPUTE=120 cargo build -p nnue-trainer --release -j 4
+```
+
+For another GPU, use its numeric compute capability instead of `120`.
+
+The following runs 384 batches per process, twice per width, with the factorizer left at its default enabled setting. Set `SHOGI_DATA` to the shared data root before running. The output directory is unique to avoid overwriting checkpoints:
+
+```bash
+set -euo pipefail
+psv=/path/to/small.psv
+progress=/path/to/progress.bin
+mkdir -p "${SHOGI_DATA:?}/runs/tatara"
+bench_root=$(mktemp -d "$SHOGI_DATA/runs/tatara/threat-width-bench.XXXXXX")
+unset NNUE_TRAIN_STEP_PROFILE
+export NNUE_TRAIN_BATCH_PROGRESS_EVERY=0
+for repeat in 1 2; do
+  for width in full 512; do
+    width_args=()
+    if [[ "$width" != full ]]; then
+      width_args=(--threat-width "$width")
+    fi
+    target/release/nnue-train \
+      --data "$psv" --output "$bench_root/width-$width-run-$repeat" \
+      --progress-coeff "$progress" --batch-size 65536 \
+      --superbatches 3 --batches-per-superbatch 128 \
+      --teacher-shuffle-buffer-mib 0 --optimizer ranger --norm-loss \
+      layerstack --layerstack-head split-skip --ft-out 1536 --l1 16 --l2 64 --num-buckets 8 \
+      --qat dense --threat-profile full "${width_args[@]}" \
+      2>&1 | tee "$bench_root/width-$width-run-$repeat.log"
+  done
+done
+```
+
+Compare the `pos/s` values from superbatches 2 and 3; the first superbatch warms up the kernels and data pipeline. These timings cover training and data loading, and exclude checkpoint writing. Report both repetitions and the GPU model. Losses between different widths are not a numerical equivalence check. For a before/after comparison of the trainer, run the same 512-width command with each trainer revision.
+
+GPU validation of the compact kernels, optimizer equivalence, and checkpoint resume is separate from timing:
+
+```bash
+cargo test -p nnue-trainer --release -j 4 partial_threat_ -- --test-threads=1
+cargo test -p nnue-trainer --release -j 4 fused_ft_optimizer_matches_separate_launches -- --test-threads=1
+cargo test -p nnue-trainer --release -j 4 explicit_full_threat_width_preserves_training -- --test-threads=1
+```
+
+## Pinned pieces
+
+Build `nnue-trainer` with Cargo feature `king-features` and pass
+`--king-features pins` with `--threat-profile full` to learn two sets of pin
+squares, one for each side relative to the perspective. The extra rows share
+a pair factor per side when FT factorization is enabled. Threat square
+factors apply to the existing attack rows. Exported nets carry the
+`PinnedPieces=1` header token and require an engine that accepts it.
+The default is `--king-features off`. Build `eval-sfen` and `ckpt-average`
+with the same Cargo feature to inspect pinned nets and export their checkpoints.

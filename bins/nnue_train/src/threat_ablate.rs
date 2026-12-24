@@ -8,7 +8,6 @@
 
 use nnue_format::LayerStackWeights;
 use shogi_features::ThreatClass;
-use shogi_features::threat::for_each_threat_pair_range;
 
 /// 占有依存 (slider) の attacker class = 香・角・飛・馬・竜。歩・桂・銀・GoldLike は
 /// 単発利き (step)。threat の利き列挙コストと index 空間幅はこの slider 群に集中する。
@@ -37,7 +36,7 @@ pub fn apply(
     ft_out: usize,
     spec: &str,
 ) -> Result<AblationStats, String> {
-    let profile = weights.feature_set.threat_profile().ok_or(
+    weights.feature_set.threat_profile().ok_or(
         "threat ablation needs a threat-enabled net (the loaded .bin has --threat-profile off)",
     )?;
     let base_ft_in = weights.feature_set.base_ft_in();
@@ -73,8 +72,8 @@ pub fn apply(
             idx.swap(i, j);
         }
         for &fi in &idx[..n] {
-            let s = (base_ft_in + fi) * ft_out;
-            weights.ft_w[s..s + ft_out].fill(0.0);
+            let (s, row_width) = weights.feature_set.ft_row_layout(base_ft_in + fi, ft_out);
+            weights.ft_w[s..s + row_width].fill(0.0);
         }
         return Ok(AblationStats {
             zeroed_dims: n,
@@ -106,15 +105,32 @@ pub fn apply(
 
     let mut zeroed_dims = 0usize;
     let mut zeroed_pairs = 0usize;
-    for_each_threat_pair_range(profile, |a_s, ac, ds, dc, fbase, width| {
-        if pred(a_s, ac, ds, dc) {
-            let s = (base_ft_in + fbase) * ft_out;
-            let e = (base_ft_in + fbase + width) * ft_out;
-            weights.ft_w[s..e].fill(0.0);
-            zeroed_dims += width;
-            zeroed_pairs += 1;
-        }
-    });
+    weights
+        .feature_set
+        .for_each_threat_pair_range(|a_s, ac, ds, dc, fbase, width| {
+            if pred(a_s, ac, ds, dc) {
+                let s = weights
+                    .feature_set
+                    .ft_row_layout(base_ft_in + fbase, ft_out)
+                    .0;
+                let e = weights
+                    .feature_set
+                    .ft_row_layout(base_ft_in + fbase + width, ft_out)
+                    .0;
+                weights.ft_w[s..e].fill(0.0);
+                zeroed_dims += width;
+                zeroed_pairs += 1;
+            }
+        });
+    if spec == "all" && zeroed_dims < threat_dims {
+        let start = weights
+            .feature_set
+            .ft_row_layout(base_ft_in + zeroed_dims, ft_out)
+            .0;
+        let end = weights.feature_set.ft_weight_len(ft_out);
+        weights.ft_w[start..end].fill(0.0);
+        zeroed_dims = threat_dims;
+    }
     Ok(AblationStats {
         zeroed_dims,
         zeroed_pairs,
@@ -133,44 +149,57 @@ pub fn norm_dump(weights: &LayerStackWeights, ft_out: usize) {
     let threat_dims = weights.feature_set.threat_dims();
 
     let row_sumsq = |fi: usize| -> f64 {
-        let s = (base_ft_in + fi) * ft_out;
-        weights.ft_w[s..s + ft_out]
+        let (s, row_width) = weights.feature_set.ft_row_layout(base_ft_in + fi, ft_out);
+        weights.ft_w[s..s + row_width]
             .iter()
             .map(|&w| f64::from(w) * f64::from(w))
             .sum()
     };
 
     let mut total = 0.0f64;
+    let mut attack_rows = 0;
     let mut by_class = [0.0f64; 9];
     let mut by_class_dims = [0usize; 9];
     let (mut attack, mut defense) = (0.0f64, 0.0f64);
     let (mut slider, mut step) = (0.0f64, 0.0f64);
     let (mut same_class, mut cross_class) = (0.0f64, 0.0f64);
 
-    for_each_threat_pair_range(profile, |a_s, ac, ds, dc, fbase, width| {
-        let mut ss = 0.0f64;
-        for i in 0..width {
-            ss += row_sumsq(fbase + i);
-        }
-        total += ss;
-        by_class[ac as usize] += ss;
-        by_class_dims[ac as usize] += width;
-        if a_s == ds {
-            defense += ss;
-        } else {
-            attack += ss;
-        }
-        if is_slider(ac) {
-            slider += ss;
-        } else {
-            step += ss;
-        }
-        if ac == dc {
-            same_class += ss;
-        } else {
-            cross_class += ss;
-        }
-    });
+    weights
+        .feature_set
+        .for_each_threat_pair_range(|a_s, ac, ds, dc, fbase, width| {
+            let mut ss = 0.0f64;
+            for i in 0..width {
+                ss += row_sumsq(fbase + i);
+            }
+            total += ss;
+            attack_rows += width;
+            by_class[ac as usize] += ss;
+            by_class_dims[ac as usize] += width;
+            if a_s == ds {
+                defense += ss;
+            } else {
+                attack += ss;
+            }
+            if is_slider(ac) {
+                slider += ss;
+            } else {
+                step += ss;
+            }
+            if ac == dc {
+                same_class += ss;
+            } else {
+                cross_class += ss;
+            }
+        });
+
+    if attack_rows < threat_dims {
+        let pins: f64 = (attack_rows..threat_dims).map(row_sumsq).sum();
+        total += pins;
+        println!(
+            "[norm-dump] pinned-piece rows L2^2={pins:.3} dims={}",
+            threat_dims - attack_rows
+        );
+    }
 
     const NAMES: [&str; 9] = [
         "Pawn", "Lance", "Knight", "Silver", "GoldLike", "Bishop", "Rook", "Horse", "Dragon",

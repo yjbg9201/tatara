@@ -8,12 +8,8 @@
 //!
 //! - `nnue-lab` ExperimentJsonV1 の互換 superset。必須フィールド (`id` / `name`
 //!   / `date` / `params.{lr,batch_size,superbatches}` / `history[]`) は常に
-//!   schema どおりの型で出力する。本リポ固有の値は `params` / `data` /
-//!   `results` (いずれも `nnue-lab` 側で passthrough) に置く。例外は schema v2 の
-//!   held-out validation メトリクスで、`history[]` 要素 (passthrough 非対象) にも
-//!   `test_loss` / `test_accuracy` を足す。これは `nnue-lab` の history schema
-//!   拡張を要する coupled change で、未拡張の `nnue-lab` では両キーが取り込み時に
-//!   削除される。
+//!   schema どおりの型で出力する。補助回帰を有効にした run は
+//!   `history[].king_aux` に回帰誤差と任意の勾配比を記録する。
 //! - 1 run = 1 ファイル。crash 耐性は incremental write で得る:
 //!   superbatch ごとに temp file + rename で全体を atomic に書き直すため、
 //!   中断時も最後の書き込みが `status: "running"` の妥当な JSON として残る。
@@ -33,8 +29,7 @@ use serde::Serialize;
 /// version 2 は held-out validation メトリクスを optional フィールドとして含む:
 /// `HistoryEntry::test_loss` / `test_accuracy`、`Results::best_test_loss`
 /// (+ superbatch)、`Params::test_data` / `test_positions`。いずれも `--test-data`
-/// 未指定の run では出力されない。`history[]` 要素への追加分は `nnue-lab` 側の
-/// history schema 拡張が要る。
+/// 未指定の run では出力されない。
 pub const SCHEMA_VERSION: u32 = 2;
 
 // `results.fv_scale` はアーキと loss により異なるため、呼び出し側が実際に export
@@ -90,7 +85,7 @@ pub struct Lineage {
 }
 
 /// レシピの指紋から除く params の key。resume で変わるのが当然の値 (総 superbatch 数・開始位置・
-/// 初期化指定) と、学習に使う局面・重み更新を変えない設定 (build・backend・スレッド数・
+/// 重みの読み込み元・層の初期化 override) と、学習に使う局面・重み更新を変えない設定 (build・backend・スレッド数・
 /// 外部の検証データとその WDL)。shuffle の窓サイズは既定 (`auto`) ではホストのメモリ量から
 /// 決まり、同じ再開でも機械によって値が変わる一方、変わるのは窓の中の局面の順序だけなので除く。
 /// LR schedule の表記は resume で checkpoint の horizon が復元されるので、同じレシピの続きなら
@@ -100,9 +95,12 @@ const NON_RECIPE_PARAMS: &[&str] = &[
     "superbatches",
     "start_superbatch",
     "init_from",
+    "init_ft_only",
     "init_preset",
+    "lookahead_init",
     "trainer_build",
     "trainer_backend",
+    "ft_pair_rows",
     "threads",
     "lr_gamma",
     "lr_step",
@@ -124,6 +122,31 @@ pub fn recipe_fingerprint(params: &Params, data_name: &str) -> u64 {
             .collect(),
         _ => std::collections::BTreeMap::new(),
     };
+    // beta1 を記録していなかった run の指紋と揃えるため、種別の既定値と同じ beta1 は
+    // 指紋に含めない。
+    let default_beta1 =
+        crate::optimizer::OptimizerKind::parse(&params.optimizer).map(|k| k.default_beta1());
+    if default_beta1 == Some(params.beta1) {
+        recipe.remove("beta1");
+    }
+    for (key, value) in [
+        (
+            "king_relative_virtual_lr_mult",
+            params.king_relative_virtual_lr_mult,
+        ),
+        (
+            "king_region_virtual_lr_mult",
+            params.king_region_virtual_lr_mult,
+        ),
+    ] {
+        if value == Some(1.0) {
+            recipe.remove(key);
+        }
+    }
+    // Checkpoints without the flag must have the same fingerprint as an explicit false.
+    if !params.threat_defended {
+        recipe.remove("threat_defended");
+    }
     recipe.insert(
         "data".to_string(),
         serde_json::Value::String(data_name.to_string()),
@@ -148,6 +171,63 @@ pub fn recipe_fingerprint(params: &Params, data_name: &str) -> u64 {
     hash
 }
 
+/// Additional teacher basename and its expected fraction of training positions.
+#[derive(Debug, Clone, Serialize)]
+pub struct MixDataParam {
+    pub name: String,
+    pub rate: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score_drop_abs: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score_clamp_abs: Option<i16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_rate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dual_label_psv: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score_override: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SamplingParams {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    tree_sample_eval_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sampling: Option<serde_json::Value>,
+}
+
+impl SamplingParams {
+    pub fn new(tree_sample_eval_only: bool, mut sampling: crate::sampling::Sampling) -> Self {
+        if !tree_sample_eval_only {
+            sampling.tree_sample_accept = 1.0;
+        }
+        if let Some(crate::sampling::KeepBucket::ProgressKpAbs { progress_coeff, .. }) =
+            &mut sampling.keep_bucket
+            && let Some(name) = progress_coeff.file_name()
+        {
+            *progress_coeff = name.into();
+        }
+        Self {
+            tree_sample_eval_only,
+            sampling: (!sampling.is_default()).then(|| sampling.settings(tree_sample_eval_only)),
+        }
+    }
+
+    pub fn with_prepared_keep_bucket(
+        tree_sample_eval_only: bool,
+        sampling: crate::sampling::Sampling,
+        prepared: Option<&crate::sampling::PreparedKeepBucket>,
+    ) -> Self {
+        let mut params = Self::new(tree_sample_eval_only, sampling);
+        if let Some(identity) = prepared.and_then(|bucket| bucket.identity.get("progress_coeff"))
+            && let Some(settings) = &mut params.sampling
+        {
+            settings["keep_bucket"]["progress_coeff_identity"] = identity.clone();
+        }
+        params
+    }
+}
+
 /// 学習パラメータ。`nnue-lab` が index する key (`architecture` / `lr` 等) と、
 /// 本リポ固有の knob (`loss_kind` / `ft_fp16` 等) を flat に並べる。flat 配置は
 /// `nnue-lab` のパラメータ差分表が run 間で比較できるようにするため。
@@ -167,6 +247,11 @@ pub struct Params {
     /// 入力 feature 総次元 `ft_in` (feature set ごとに異なる)。export 形状の
     /// base 値で、FT factorizer の仮想行は含めない。
     pub ft_in: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threat_width: Option<usize>,
+    /// Whether CrossSide Threat rows are split by target defense.
+    #[serde(default)]
+    pub threat_defended: bool,
     /// FT factorizer (学習時仮想特徴) を有効にした run なら `Some(true)`。
     /// 無効の run では省略 (factorizer 以前の run の JSON と同形)。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -175,6 +260,8 @@ pub struct Params {
     /// has a shared term in the base architecture and is therefore not represented here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stack_shared_delta: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ft_pair_rows: Option<usize>,
     /// FT 出力次元 (per-perspective)。入力次元ではない点に注意。
     pub l0: usize,
     pub l1: usize,
@@ -183,6 +270,11 @@ pub struct Params {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub num_buckets: Option<usize>,
     pub optimizer: String,
+    /// optimizer に渡した beta1 (`--beta1` か種別の既定値)。記録の無い古い
+    /// experiment.json は種別の既定値で学習している。
+    pub beta1: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lookahead_init: Option<String>,
     /// bucket mode の canonical 名 (`progresskpabs` 等)。bucket 無しアーキでは未指定。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bucket_mode: Option<String>,
@@ -200,6 +292,10 @@ pub struct Params {
     /// `lr` / `lr_gamma` / `lr_step` は step スケジュール用の生 flag 値で、
     /// 他スケジュールでは未使用なため、再現に必要な実効形をここに残す。
     pub lr_schedule: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qat_warmup_steps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lr_total_steps: Option<u64>,
     pub batch_size: usize,
     pub batches_per_superbatch: usize,
     pub superbatches: usize,
@@ -223,15 +319,33 @@ pub struct Params {
     pub validation_wdl: Option<f32>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub wdl_ignore_draws: bool,
+    #[serde(skip_serializing_if = "crate::wdl_jitter::WdlJitter::is_disabled")]
+    pub wdl_jitter: crate::wdl_jitter::WdlJitter,
     pub scale: f32,
     pub weight_decay: f32,
     /// optimizer の param-group (ft / dense / bias) ごとの有効 weight_decay と
     /// lr_mult。per-group override flag を一つでも指定した run でのみ 6 値すべてを
     /// `Some` で記録し、全未指定の既定 run では省略する (大域 `weight_decay` と
     /// lr_mult=1.0 が全 group に適用され、`weight_decay` フィールドで足りるため)。
-    /// `ft` は `ft_w` / `psqt_w`、`dense` は L1/L1 shared/L2/L3 weight、`bias` は全 bias。
+    /// `ft` は入力側重み、`dense` は全結合層の重み、`bias` は全 bias。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ft_weight_decay: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ft_weight_clamp_i8: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ft_grad_keep: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ft_weight_qat: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ft_i8_clamp: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ft_weight_qat_start_sb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ft_qa: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threat_weight_clamp_i8: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ft_weight_clamp_i8_interval: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dense_weight_decay: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -242,6 +356,41 @@ pub struct Params {
     pub dense_lr_mult: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bias_lr_mult: Option<f32>,
+    /// Explicit learning-rate multiplier for the weights of the first dense layer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub l1_lr_mult: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub l1_shared_weight_decay: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adam_bias_correction: Option<bool>,
+    /// Explicit multiplier on the FT learning rate for real piece rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ft_piece_lr_mult: Option<f32>,
+    /// Explicit multiplier on the FT learning rate for real Threat rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threat_lr_mult: Option<f32>,
+    /// `true` when the shared Threat square rows are trained; omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threat_square_factorize: Option<bool>,
+    /// `true` when the shared king-region piece rows are trained.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub king_region_factorize: Option<bool>,
+    /// Weight of the training-only king targets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub king_aux_weight: Option<f32>,
+    /// Share piece rows by offset from each perspective king.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub king_relative_factorize: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub king_relative_virtual_lr_mult: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub king_region_virtual_lr_mult: Option<f32>,
+    /// Effective learning-rate multiplier of the Threat square rows (with the factorization only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threat_square_virtual_lr_mult: Option<f32>,
+    /// Explicit learning-rate multiplier of the threat-pair virtual rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threat_pair_virtual_lr_mult: Option<f32>,
     /// norm loss (per-weight-group L2-norm 正則化) の強度係数。`--norm-loss` 有効時
     /// のみ `Some(factor)`、無効な run では省略する (`--norm-loss-factor`)。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -275,21 +424,36 @@ pub struct Params {
     /// `|score| >= score_drop_abs` の局面を loss から除外する閾値。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score_drop_abs: Option<i32>,
+    #[serde(flatten)]
+    pub sampling: SamplingParams,
     /// drop を生き残った局面の score を `[-c, c]` に飽和させる閾値。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score_clamp_abs: Option<i32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mix_data: Vec<MixDataParam>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mix_seed: Option<u64>,
     /// `--score-override` の入力ファイル basename。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score_override: Option<String>,
     /// `--score-override-mask` の入力ファイル basename。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score_override_mask: Option<String>,
+    /// `--skip-mask` の basename・サイズ・ファイル全体の SHA-256。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_mask: Option<serde_json::Value>,
     /// PSV record 内の DL score 選択方式 (`all` / `gated`)。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dual_label_psv: Option<String>,
     /// `--init-from` の入力ファイル basename (pretrained start)。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub init_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub init_seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub freeze_ft: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub init_ft_only: bool,
     /// 重み初期化の override 要約 (`--init-{ft,l1,l1-shared,l2,l3}` で差し替えた層名)。
     /// override の無い既定の run では省略する。field 名は experiment.json schema
     /// 互換のため従来どおり `init_preset`。
@@ -300,9 +464,11 @@ pub struct Params {
     /// にするためここではなく `test_tail_positions` 側に N が入る。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test_data: Option<String>,
-    /// held-out validation の検証局面数 (`--test-positions` の要求値)。実際の
-    /// 検証集合は `batch_size` 単位に切り上げた満タン batch 数になる。
-    /// `--test-data` または `--test-tail-positions` 指定時のみ `Some`。
+    /// held-out validation の検証局面数の上限 (`--test-positions` の要求値)。
+    /// 実際の評価数は上限内の使用可能な局面数を 16 の倍数に切り下げた値で、
+    /// 学習 batch の大きさに依存しない。
+    /// `--test-data` または `--test-tail-positions` と `--test-positions` を指定した
+    /// ときだけ `Some`。省略した run は held-out source の全局面を評価する。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test_positions: Option<usize>,
     /// `--test-tail-positions` の値 (training PSV 末尾を holdout に分離する局面数)。
@@ -340,6 +506,14 @@ pub struct DataInfo {
 /// run 全体の集約結果。
 #[derive(Debug, Clone, Serialize)]
 pub struct Results {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_ft_pair_rows: Option<usize>,
+    /// In-check exclusions after reader sampling per teacher, including prefetch and rereads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_in_check: Option<Vec<u64>>,
+    /// Cumulative bitmap exclusions per teacher, including prefetch and epoch rereads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_by_mask: Option<Vec<u64>>,
     pub training_time_seconds: u64,
     pub fv_scale: Option<i32>,
     /// `control.json` で適用された実効終了 superbatch。control 未適用なら省略。
@@ -365,11 +539,29 @@ pub struct Results {
     pub failure_reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct KingAuxMetrics {
+    pub attacked_squares_mse: f64,
+    pub escape_squares_mse: f64,
+    pub declaration_points_mse: f64,
+    pub mse: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gradient: Option<KingAuxGradientRatios>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct KingAuxGradientRatios {
+    pub ft_weight_ratio: Option<f64>,
+    pub ft_bias_ratio: Option<f64>,
+}
+
 /// superbatch 1 点分の training loss と、有効時の held-out validation メトリクス。
 #[derive(Debug, Clone, Serialize)]
 pub struct HistoryEntry {
     pub superbatch: usize,
     pub loss: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub king_aux: Option<KingAuxMetrics>,
     /// held-out 検証データ上の平均 loss。`--test-data` 指定時のみ `Some`。
     /// 非有限値 (発散) は JSON 数値に表せないため `None` として記録する。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -410,7 +602,16 @@ pub struct ExperimentDoc {
     /// tatara の source revision。取得できなければ省略。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    /// 起動時の引数を空白でつないだもの。引数の区切りは復元できないので、区切りが要るときは
+    /// `command_args` を使う。
     pub command: String,
+    /// 起動時の引数 (argv) をそのまま並べたもの。
+    pub command_args: Vec<String>,
+    /// `command_args` のうち、ファイルパスを値に取る引数 (`PathBuf` の引数) の値を含む位置。
+    /// nnue-lab は公開時にこの位置の引数を伏せてコマンドを見せる。引数を解釈できず位置を
+    /// 決められなかったときは省略し、nnue-lab はコマンドを丸ごと隠す。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_path_args: Option<Vec<usize>>,
     /// resume した run のみ持つ。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lineage: Option<Lineage>,
@@ -420,6 +621,10 @@ pub struct ExperimentDoc {
     pub history: Vec<HistoryEntry>,
     /// run が書き出した checkpoint ファイル名の生成記録 (informational)。
     pub checkpoints: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub control_history: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<serde_json::Value>,
 }
 
 /// status 文字列。`nnue-lab` の enum が `running` / `completed` のみ受け付ける
@@ -442,7 +647,8 @@ impl ExperimentDoc {
         name: String,
         start_epoch_secs: u64,
         commit: Option<String>,
-        command: String,
+        command_args: Vec<String>,
+        command_path_args: Option<Vec<usize>>,
         lineage: Option<Lineage>,
         params: Params,
         data: DataInfo,
@@ -458,11 +664,16 @@ impl ExperimentDoc {
             date,
             status: STATUS_RUNNING.to_string(),
             commit,
-            command,
+            command: command_args.join(" "),
+            command_args,
+            command_path_args,
             lineage,
             params,
             data,
             results: Results {
+                skipped_in_check: None,
+                effective_ft_pair_rows: None,
+                skipped_by_mask: None,
                 training_time_seconds: 0,
                 fv_scale,
                 target_superbatches: None,
@@ -476,6 +687,8 @@ impl ExperimentDoc {
             },
             history: Vec::new(),
             checkpoints: Vec::new(),
+            control_history: Vec::new(),
+            stopped: None,
         }
     }
 }
@@ -494,6 +707,17 @@ pub struct ExperimentLogger {
 }
 
 impl ExperimentLogger {
+    pub fn record_ft_pairs(&mut self, count: usize) {
+        self.doc.results.effective_ft_pair_rows = Some(count);
+    }
+    pub fn record_skipped_by_mask(&mut self, counts: Vec<u64>) {
+        self.doc.results.skipped_by_mask = Some(counts);
+    }
+
+    pub fn record_skipped_in_check(&mut self, counts: Vec<u64>) {
+        self.doc.results.skipped_in_check = Some(counts);
+    }
+
     /// `path` に書き出すロガーを作る。`path` 末尾は run 一意なファイル名。
     pub fn new(path: PathBuf, doc: ExperimentDoc) -> Self {
         Self {
@@ -516,6 +740,16 @@ impl ExperimentLogger {
     /// 書き込み先 path。
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn record_control(&mut self, sb: usize, target: Option<usize>, pause: bool) {
+        self.doc.control_history.push(
+            serde_json::json!({"superbatch": sb, "target_superbatches": target, "pause": pause}),
+        );
+    }
+
+    pub fn record_stop(&mut self, sb: usize, pause: bool) {
+        self.doc.stopped = Some(serde_json::json!({"superbatch": sb, "paused": pause}));
     }
 
     /// `control.json` で適用された実効終了 superbatch を記録する。
@@ -541,9 +775,10 @@ impl ExperimentLogger {
         mean_loss: f64,
         sb_positions: u64,
         elapsed_seconds: f64,
-        test_loss: Option<f64>,
-        test_accuracy: Option<f64>,
+        test_metrics: (Option<f64>, Option<f64>),
+        king_aux: Option<KingAuxMetrics>,
     ) {
+        let (test_loss, test_accuracy) = test_metrics;
         if !mean_loss.is_finite() {
             self.mark_failed(
                 format!("non-finite training loss at superbatch {superbatch}: {mean_loss}"),
@@ -559,6 +794,7 @@ impl ExperimentLogger {
         self.doc.history.push(HistoryEntry {
             superbatch,
             loss: mean_loss,
+            king_aux,
             test_loss,
             test_accuracy,
         });
@@ -639,8 +875,10 @@ impl ExperimentLogger {
     /// 書き込みと同期が成功するまで既存の JSON を保持する。
     pub fn write(&self) -> io::Result<()> {
         crate::artifact::write_atomic(&self.path, |writer| {
-            serde_json::to_writer_pretty(&mut *writer, &self.doc).map_err(io::Error::other)?;
-            writer.write_all(b"\n")
+            let context = |error| crate::artifact::path_error(&self.path, error);
+            serde_json::to_writer_pretty(&mut *writer, &self.doc)
+                .map_err(|error| context(error.into()))?;
+            writer.write_all(b"\n").map_err(context)
         })
     }
 
@@ -720,7 +958,8 @@ mod tests {
             "exp".to_string(),
             1_747_000_000,
             None,
-            "nnue-train".to_string(),
+            vec!["nnue-train".to_string()],
+            None,
             None,
             sample_params(),
             sample_data(),
@@ -733,6 +972,118 @@ mod tests {
         let results = serde_json::to_value(&doc.results).expect("serialise results");
         assert!(results.get("fv_scale").is_some());
         assert!(results["fv_scale"].is_null());
+    }
+
+    #[test]
+    fn sampling_options_change_recipe_fingerprint() {
+        let base = sample_params();
+        let original = recipe_fingerprint(&base, "teacher.psv");
+        let variants = [
+            crate::sampling::Sampling {
+                skip_in_check: true,
+                ..Default::default()
+            },
+            crate::sampling::Sampling {
+                keep_rate: 0.25,
+                ..Default::default()
+            },
+            crate::sampling::Sampling {
+                min_ply: Some(18),
+                ..Default::default()
+            },
+            crate::sampling::Sampling {
+                ply_keep_curve: vec![(0.0, 0.5)],
+                ..Default::default()
+            },
+            crate::sampling::Sampling {
+                bucket_keep_rates: Some(vec![1.0; 9]),
+                ..Default::default()
+            },
+            crate::sampling::Sampling {
+                skip_seed: 42,
+                ..Default::default()
+            },
+        ];
+        for sampling in variants {
+            let mut params = base.clone();
+            params.sampling = SamplingParams::new(false, sampling);
+            assert_ne!(recipe_fingerprint(&params, "teacher.psv"), original);
+        }
+    }
+
+    #[test]
+    fn skip_mask_content_changes_recipe_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("skip.bin");
+        let mut params = sample_params();
+        let off = recipe_fingerprint(&params, "teacher.psv");
+        std::fs::write(&path, [1, 0]).unwrap();
+        params.skip_mask = Some(crate::loader_state::skip_mask_identity(&path).unwrap());
+        let enabled = recipe_fingerprint(&params, "teacher.psv");
+        assert_ne!(off, enabled);
+        std::fs::write(&path, [2, 0]).unwrap();
+        params.skip_mask = Some(crate::loader_state::skip_mask_identity(&path).unwrap());
+        assert_ne!(recipe_fingerprint(&params, "teacher.psv"), enabled);
+    }
+
+    #[test]
+    fn skip_mask_identity_covers_every_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("skip.bin");
+        let mut bytes = vec![0_u8; 64 * 1024];
+        std::fs::write(&path, &bytes).unwrap();
+        let before = crate::loader_state::skip_mask_identity(&path).unwrap();
+        bytes[10_000] = 1;
+        std::fs::write(&path, &bytes).unwrap();
+        assert_ne!(
+            crate::loader_state::skip_mask_identity(&path).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn independent_sampling_params_fingerprint_the_loaded_coefficients() {
+        use crate::sampling::{KeepBucket, Sampling};
+
+        let root = tempfile::tempdir().unwrap();
+        let progress_coeff = root.path().join("progress.bin");
+        let mut bytes =
+            vec![0; size_of::<f64>() * shogi_features::SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS];
+        std::fs::write(&progress_coeff, &bytes).unwrap();
+        let sampling = Sampling {
+            keep_bucket: Some(KeepBucket::ProgressKpAbs {
+                progress_coeff: progress_coeff.clone(),
+                num_buckets: 8,
+            }),
+            bucket_keep_rates: Some(vec![0.5; 8]),
+            ..Default::default()
+        };
+        let first = sampling.prepare_keep_bucket().unwrap();
+        let first_identity = crate::artifact::artifact_bytes_identity(&bytes);
+        bytes[..size_of::<f64>()].copy_from_slice(&1.0_f64.to_le_bytes());
+        std::fs::write(&progress_coeff, &bytes).unwrap();
+        let changed = sampling.prepare_keep_bucket().unwrap();
+
+        let mut params = sample_params();
+        params.sampling =
+            SamplingParams::with_prepared_keep_bucket(false, sampling.clone(), first.as_ref());
+        assert_eq!(
+            serde_json::to_value(&params).unwrap()["sampling"]["keep_bucket"],
+            serde_json::json!({
+                "mode": "progresskpabs",
+                "num_buckets": 8,
+                "progress_coeff": "progress.bin",
+                "progress_coeff_identity": first_identity,
+            }),
+        );
+        let fingerprint = recipe_fingerprint(&params, "teacher.psv");
+        params.sampling =
+            SamplingParams::with_prepared_keep_bucket(false, sampling, changed.as_ref());
+        assert_eq!(
+            serde_json::to_value(&params).unwrap()["sampling"]["keep_bucket"]["progress_coeff_identity"],
+            crate::artifact::artifact_bytes_identity(&bytes),
+        );
+        assert_ne!(fingerprint, recipe_fingerprint(&params, "teacher.psv"));
     }
 
     #[test]
@@ -755,6 +1106,23 @@ mod tests {
         let mut schedule = sample_params();
         schedule.lr_schedule = "constant".to_string();
         assert_ne!(recipe_fingerprint(&schedule, "teacher.psv"), fingerprint);
+        let mut steps = sample_params();
+        steps.lr_total_steps = Some(100);
+        assert_ne!(recipe_fingerprint(&steps, "teacher.psv"), fingerprint);
+        assert_eq!(serde_json::to_value(&steps).unwrap()["lr_total_steps"], 100);
+        assert!(
+            serde_json::to_value(&base)
+                .unwrap()
+                .get("qat_warmup_steps")
+                .is_none()
+        );
+        let mut warmup = sample_params();
+        warmup.qat_warmup_steps = Some(100);
+        assert_ne!(recipe_fingerprint(&warmup, "teacher.psv"), fingerprint);
+        assert_eq!(
+            serde_json::to_value(&warmup).unwrap()["qat_warmup_steps"],
+            100
+        );
         let mut holdout = sample_params();
         holdout.test_tail_positions = Some(10_000);
         assert_ne!(recipe_fingerprint(&holdout, "teacher.psv"), fingerprint);
@@ -766,6 +1134,77 @@ mod tests {
         changed_lr.lr *= 0.5;
         assert_ne!(recipe_fingerprint(&changed_lr, "teacher.psv"), fingerprint);
         assert_ne!(recipe_fingerprint(&base, "other.psv"), fingerprint);
+    }
+
+    #[test]
+    fn optimizer_options_are_omitted_unless_requested_and_fingerprinted() {
+        let base = sample_params();
+        let value = serde_json::to_value(&base).unwrap();
+        assert!(value.get("l1_shared_weight_decay").is_none());
+        assert!(value.get("adam_bias_correction").is_none());
+        let original = recipe_fingerprint(&base, "teacher.psv");
+        let mut changed = base.clone();
+        changed.l1_shared_weight_decay = Some(0.0);
+        assert_ne!(recipe_fingerprint(&changed, "teacher.psv"), original);
+        assert_eq!(
+            serde_json::to_value(&changed).unwrap()["l1_shared_weight_decay"],
+            0.0
+        );
+        let mut changed = base;
+        changed.adam_bias_correction = Some(true);
+        assert_ne!(recipe_fingerprint(&changed, "teacher.psv"), original);
+        assert_eq!(
+            serde_json::to_value(&changed).unwrap()["adam_bias_correction"],
+            true
+        );
+    }
+
+    #[test]
+    fn l1_lr_mult_is_optional_and_changes_recipe_fingerprint() {
+        let mut params = sample_params();
+        params.dense_lr_mult = Some(2.0);
+        assert!(
+            serde_json::to_value(&params)
+                .unwrap()
+                .get("l1_lr_mult")
+                .is_none()
+        );
+        let fallback = recipe_fingerprint(&params, "teacher.psv");
+
+        params.l1_lr_mult = Some(1.0);
+        assert_eq!(serde_json::to_value(&params).unwrap()["l1_lr_mult"], 1.0);
+        let explicit = recipe_fingerprint(&params, "teacher.psv");
+        assert_ne!(fallback, explicit);
+
+        params.l1_lr_mult = Some(0.25);
+        assert_ne!(explicit, recipe_fingerprint(&params, "teacher.psv"));
+    }
+
+    #[test]
+    fn ft_row_lr_mults_are_optional_and_change_the_recipe_fingerprint() {
+        let base = sample_params();
+        let base_json = serde_json::to_value(&base).unwrap();
+        let default_fingerprint = recipe_fingerprint(&base, "teacher.psv");
+        for (key, set) in [
+            (
+                "ft_piece_lr_mult",
+                (|p: &mut Params, mult| p.ft_piece_lr_mult = mult) as fn(&mut Params, Option<f32>),
+            ),
+            ("threat_lr_mult", |p: &mut Params, mult| {
+                p.threat_lr_mult = mult
+            }),
+        ] {
+            assert!(base_json.get(key).is_none());
+            let mut params = base.clone();
+            set(&mut params, Some(1.0));
+            assert_eq!(serde_json::to_value(&params).unwrap()[key], 1.0);
+            let explicit = recipe_fingerprint(&params, "teacher.psv");
+            assert_ne!(default_fingerprint, explicit);
+
+            set(&mut params, Some(0.0));
+            assert_eq!(serde_json::to_value(&params).unwrap()[key], 0.0);
+            assert_ne!(explicit, recipe_fingerprint(&params, "teacher.psv"));
+        }
     }
 
     #[test]
@@ -787,12 +1226,164 @@ mod tests {
         );
     }
 
+    #[test]
+    fn mixing_recipe_records_ordered_names_rates_and_seed() {
+        let base = sample_params();
+        let value = serde_json::to_value(&base).unwrap();
+        assert!(value.get("mix_data").is_none());
+        assert!(value.get("mix_seed").is_none());
+        let mut mixed = base.clone();
+        mixed.mix_data = vec![MixDataParam {
+            name: "tree.psv".into(),
+            rate: 0.03,
+            score_drop_abs: None,
+            score_clamp_abs: None,
+            keep_rate: None,
+            dual_label_psv: None,
+            score_override: None,
+        }];
+        mixed.mix_seed = Some(0);
+        let hash = recipe_fingerprint(&mixed, "main.psv");
+        assert_ne!(hash, recipe_fingerprint(&base, "main.psv"));
+        let value = serde_json::to_value(&mixed).unwrap();
+        assert_eq!(
+            value["mix_data"],
+            serde_json::json!([{"name": "tree.psv", "rate": 0.03}])
+        );
+        assert_eq!(recipe_fingerprint(&base, "main.psv"), 0x4bf0_04b9_8bee_10a0);
+        assert_eq!(hash, 0x08f6_75e6_1952_e498);
+        let mut marked = mixed.clone();
+        marked.sampling = SamplingParams::new(true, Default::default());
+        let marked_hash = recipe_fingerprint(&marked, "main.psv");
+        assert_eq!(marked_hash, 0xd781_420e_46d2_e7a1);
+        marked.sampling = SamplingParams::new(
+            true,
+            crate::sampling::Sampling {
+                tree_sample_accept: 0.25,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            serde_json::to_value(&marked).unwrap()["sampling"]["tree_sample_accept"],
+            0.25
+        );
+        assert_ne!(recipe_fingerprint(&marked, "main.psv"), marked_hash);
+
+        let mut overridden = mixed.clone();
+        overridden.mix_data[0].keep_rate = Some(1.0);
+        assert_eq!(
+            serde_json::to_value(&overridden).unwrap()["mix_data"][0]["keep_rate"],
+            1.0
+        );
+        assert_ne!(recipe_fingerprint(&overridden, "main.psv"), hash);
+
+        for mode in ["all", "gated"] {
+            let mut dual = mixed.clone();
+            dual.mix_data[0].dual_label_psv = Some(mode.into());
+            assert_eq!(
+                serde_json::to_value(&dual).unwrap()["mix_data"][0]["dual_label_psv"],
+                mode
+            );
+            assert_ne!(hash, recipe_fingerprint(&dual, "main.psv"));
+        }
+        for changed in 0..5 {
+            let mut params = mixed.clone();
+            match changed {
+                0 => params.mix_data[0].name = "other.psv".into(),
+                1 => params.mix_data[0].rate = 0.04,
+                2 => params.mix_seed = Some(1),
+                3 => params.mix_data[0].score_drop_abs = Some(1000),
+                _ => params.mix_data[0].score_clamp_abs = Some(100),
+            }
+            assert_ne!(hash, recipe_fingerprint(&params, "main.psv"));
+        }
+    }
+
+    #[test]
+    fn threat_defended_is_recorded_and_changes_the_recipe_fingerprint() {
+        let mut params = sample_params();
+        let off = recipe_fingerprint(&params, "teacher.psv");
+        assert_eq!(
+            serde_json::to_value(&params).unwrap()["threat_defended"],
+            false
+        );
+        params.threat_defended = true;
+        assert_eq!(
+            serde_json::to_value(&params).unwrap()["threat_defended"],
+            true
+        );
+        assert_ne!(recipe_fingerprint(&params, "teacher.psv"), off);
+    }
+
     /// 指紋は checkpoint に保存して版をまたいで比較するので、計算方法が変わったら検出する。
     #[test]
     fn recipe_fingerprint_is_stable() {
         assert_eq!(
             recipe_fingerprint(&sample_params(), "teacher.psv"),
             RECIPE_FINGERPRINT_PIN
+        );
+    }
+
+    /// 既定値の beta1 は指紋に入らないので、beta1 を記録していなかった版の
+    /// checkpoint と同じ指紋になる (`recipe_fingerprint_is_stable` の固定値が同じ根拠)。
+    #[test]
+    fn beta1_is_recorded_and_only_a_non_default_value_changes_the_recipe() {
+        let base = sample_params();
+        assert_eq!(
+            serde_json::to_value(&base).unwrap()["beta1"],
+            serde_json::json!(0.99_f32)
+        );
+        let original = recipe_fingerprint(&base, "teacher.psv");
+
+        let mut overridden = base.clone();
+        overridden.beta1 = 0.9;
+        assert_ne!(recipe_fingerprint(&overridden, "teacher.psv"), original);
+
+        let mut radam = base.clone();
+        radam.optimizer = "radam".to_string();
+        radam.beta1 = 0.9;
+        let mut radam_overridden = radam.clone();
+        radam_overridden.beta1 = 0.99;
+        assert_ne!(
+            recipe_fingerprint(&radam, "teacher.psv"),
+            recipe_fingerprint(&radam_overridden, "teacher.psv")
+        );
+    }
+
+    #[test]
+    fn ft_qa_255_is_recorded_in_the_recipe() {
+        let mut params = sample_params();
+        assert!(
+            serde_json::to_value(&params)
+                .unwrap()
+                .get("ft_qa")
+                .is_none()
+        );
+        params.ft_qa = Some(255);
+        assert_eq!(serde_json::to_value(&params).unwrap()["ft_qa"], 255);
+        assert_ne!(
+            recipe_fingerprint(&params, "teacher.psv"),
+            RECIPE_FINGERPRINT_PIN
+        );
+    }
+
+    #[test]
+    fn init_seed_is_optional_and_changes_the_recipe_fingerprint() {
+        let mut params = sample_params();
+        assert!(
+            serde_json::to_value(&params)
+                .unwrap()
+                .get("init_seed")
+                .is_none()
+        );
+        params.init_seed = Some(0);
+        let zero = recipe_fingerprint(&params, "teacher.psv");
+        assert_ne!(zero, RECIPE_FINGERPRINT_PIN);
+        params.init_seed = Some(u64::MAX);
+        assert_ne!(recipe_fingerprint(&params, "teacher.psv"), zero);
+        assert_eq!(
+            serde_json::to_value(&params).unwrap()["init_seed"].as_u64(),
+            Some(u64::MAX)
         );
     }
 
@@ -819,20 +1410,26 @@ mod tests {
             trainer_backend: None,
             architecture: "LayerStack-1536-16-32-9bucket".to_string(),
             feature_set: "halfka-hm-merged".to_string(),
+            threat_width: None,
             ft_in: 73_305,
             ft_factorize: None,
             stack_shared_delta: None,
+            ft_pair_rows: None,
             l0: 1536,
             l1: 16,
             l2: 32,
             num_buckets: Some(9),
             optimizer: "ranger".to_string(),
+            beta1: 0.99,
+            lookahead_init: None,
             bucket_mode: Some("progresskpabs".to_string()),
             activation: None,
             progress_coeff: Some("progress.bin".to_string()),
             lr: 8.75e-4,
             lr_gamma: 0.995,
             lr_step: 1,
+            qat_warmup_steps: None,
+            lr_total_steps: None,
             lr_schedule: "start 0.000875 gamma 0.995 drop every 1 superbatches".to_string(),
             batch_size: 65_536,
             batches_per_superbatch: 6_104,
@@ -846,14 +1443,37 @@ mod tests {
             wdl_schedule_superbatch: None,
             validation_wdl: None,
             wdl_ignore_draws: false,
+            wdl_jitter: Default::default(),
             scale: 290.0,
             weight_decay: 0.0,
             ft_weight_decay: None,
+            ft_weight_clamp_i8: None,
+            ft_grad_keep: None,
+            ft_weight_qat: None,
+            ft_i8_clamp: None,
+            ft_weight_qat_start_sb: None,
+            ft_qa: None,
+            threat_weight_clamp_i8: None,
+            ft_weight_clamp_i8_interval: None,
             dense_weight_decay: None,
             bias_weight_decay: None,
             ft_lr_mult: None,
             dense_lr_mult: None,
             bias_lr_mult: None,
+            l1_lr_mult: None,
+            l1_shared_weight_decay: None,
+            adam_bias_correction: None,
+            ft_piece_lr_mult: None,
+            threat_lr_mult: None,
+            threat_square_factorize: None,
+            king_region_factorize: None,
+            king_aux_weight: None,
+            king_relative_factorize: None,
+            threat_defended: false,
+            threat_square_virtual_lr_mult: None,
+            king_relative_virtual_lr_mult: None,
+            king_region_virtual_lr_mult: None,
+            threat_pair_virtual_lr_mult: None,
             norm_loss_factor: None,
             qa: 127,
             qb: 64,
@@ -868,11 +1488,18 @@ mod tests {
             wrm_weight_boost_w1: Some(0.0),
             wrm_weight_boost_w2: Some(0.5),
             score_drop_abs: None,
+            sampling: Default::default(),
             score_clamp_abs: None,
+            mix_data: Vec::new(),
+            mix_seed: None,
             score_override: None,
             score_override_mask: None,
+            skip_mask: None,
             dual_label_psv: None,
             init_from: None,
+            init_seed: None,
+            freeze_ft: false,
+            init_ft_only: false,
             init_preset: None,
             test_data: None,
             test_positions: None,
@@ -903,12 +1530,46 @@ mod tests {
             "rshogi".to_string(),
             1_747_000_000,
             Some("7beb263".to_string()),
-            "nnue-train --data teacher.psv".to_string(),
+            vec![
+                "nnue-train".to_string(),
+                "--data".to_string(),
+                "teacher.psv".to_string(),
+            ],
+            None,
             None,
             sample_params(),
             sample_data(),
             Some(nnue_format::layerstack_weights::FV_SCALE),
         )
+    }
+
+    #[test]
+    fn command_keeps_argv_alongside_the_joined_string() {
+        let argv = vec![
+            "nnue-train".to_string(),
+            "--data".to_string(),
+            "/srv/teachers/private alice".to_string(),
+        ];
+        let doc = ExperimentDoc::new(
+            "net-20260517t041530z".to_string(),
+            "net".to_string(),
+            1_747_000_000,
+            None,
+            argv.clone(),
+            Some(vec![2]),
+            None,
+            sample_params(),
+            sample_data(),
+            None,
+        );
+        let json = serde_json::to_value(&doc).unwrap();
+        assert_eq!(json["command_args"], serde_json::json!(argv));
+        assert_eq!(json["command"], argv.join(" "));
+        assert_eq!(json["command_path_args"], serde_json::json!([2]));
+
+        let unknown = sample_doc();
+        let json = serde_json::to_value(&unknown).unwrap();
+        assert!(json.get("command_path_args").is_none());
     }
 
     #[test]
@@ -927,6 +1588,23 @@ mod tests {
     }
 
     #[test]
+    fn ft_pair_rows_record_limit_and_effective_count() {
+        let mut doc = sample_doc();
+        let original = recipe_fingerprint(&doc.params, "teacher.psv");
+        doc.params.ft_pair_rows = Some(0);
+        assert_eq!(recipe_fingerprint(&doc.params, "teacher.psv"), original);
+        doc.params.ft_pair_rows = Some(1000);
+        let mut logger = ExperimentLogger::new(PathBuf::new(), doc);
+        let recipe = logger.recipe_fingerprint();
+        assert_eq!(recipe, original);
+        logger.record_ft_pairs(900);
+        let json = serde_json::to_value(&logger.doc).unwrap();
+        assert_eq!(json["params"]["ft_pair_rows"], 1000);
+        assert_eq!(json["results"]["effective_ft_pair_rows"], 900);
+        assert_eq!(logger.recipe_fingerprint(), recipe);
+    }
+
+    #[test]
     fn new_doc_is_running_with_empty_history() {
         let doc = sample_doc();
         assert_eq!(doc.status, "running");
@@ -940,9 +1618,9 @@ mod tests {
     #[test]
     fn record_superbatch_updates_history_and_aggregates() {
         let mut logger = ExperimentLogger::new(PathBuf::from("/tmp/unused.json"), sample_doc());
-        logger.record_superbatch(1, 0.04, 1_000_000, 10.0, None, None);
-        logger.record_superbatch(2, 0.03, 1_000_000, 20.0, None, None);
-        logger.record_superbatch(3, 0.035, 1_000_000, 30.0, None, None);
+        logger.record_superbatch(1, 0.04, 1_000_000, 10.0, (None, None), None);
+        logger.record_superbatch(2, 0.03, 1_000_000, 20.0, (None, None), None);
+        logger.record_superbatch(3, 0.035, 1_000_000, 30.0, (None, None), None);
 
         assert_eq!(logger.doc.history.len(), 3);
         assert_eq!(logger.doc.results.best_loss, Some(0.03));
@@ -958,8 +1636,8 @@ mod tests {
     fn non_finite_loss_records_failure_without_a_history_point() {
         for loss in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let mut logger = ExperimentLogger::new(PathBuf::from("unused.json"), sample_doc());
-            logger.record_superbatch(1, 0.04, 1_000, 1.0, None, None);
-            logger.record_superbatch(2, loss, 1_000, 2.0, None, None);
+            logger.record_superbatch(1, 0.04, 1_000, 1.0, (None, None), None);
+            logger.record_superbatch(2, loss, 1_000, 2.0, (None, None), None);
             logger.mark_finished(3.0);
             let value = serde_json::to_value(&logger.doc).unwrap();
             assert_eq!(value["status"], "running");
@@ -982,10 +1660,10 @@ mod tests {
     #[test]
     fn record_superbatch_tracks_validation_metrics() {
         let mut logger = ExperimentLogger::new(PathBuf::from("/tmp/unused.json"), sample_doc());
-        logger.record_superbatch(1, 0.04, 1_000, 1.0, Some(0.05), Some(0.81));
-        logger.record_superbatch(2, 0.03, 1_000, 2.0, Some(0.042), Some(0.84));
+        logger.record_superbatch(1, 0.04, 1_000, 1.0, (Some(0.05), Some(0.81)), None);
+        logger.record_superbatch(2, 0.03, 1_000, 2.0, (Some(0.042), Some(0.84)), None);
         // 非有限な test_loss は None に落ち、history にも best_test_loss にも入らない。
-        logger.record_superbatch(3, 0.02, 1_000, 3.0, Some(f64::INFINITY), Some(0.9));
+        logger.record_superbatch(3, 0.02, 1_000, 3.0, (Some(f64::INFINITY), Some(0.9)), None);
 
         assert_eq!(logger.doc.history[0].test_loss, Some(0.05));
         assert_eq!(logger.doc.history[0].test_accuracy, Some(0.81));
@@ -999,7 +1677,7 @@ mod tests {
     fn validation_metrics_omitted_when_never_recorded() {
         // `--test-data` 無し相当: test_loss / test_accuracy を渡さない run。
         let mut logger = ExperimentLogger::new(PathBuf::from("/tmp/unused.json"), sample_doc());
-        logger.record_superbatch(1, 0.04, 1_000, 1.0, None, None);
+        logger.record_superbatch(1, 0.04, 1_000, 1.0, (None, None), None);
         let v = serde_json::to_value(&logger.doc).expect("serialise");
         assert!(v["history"][0].get("test_loss").is_none());
         assert!(v["history"][0].get("test_accuracy").is_none());
@@ -1009,7 +1687,7 @@ mod tests {
     #[test]
     fn mark_interrupted_keeps_running_status() {
         let mut logger = ExperimentLogger::new(PathBuf::from("/tmp/unused.json"), sample_doc());
-        logger.record_superbatch(1, 0.04, 1_000, 1.0, None, None);
+        logger.record_superbatch(1, 0.04, 1_000, 1.0, (None, None), None);
         logger.mark_interrupted();
         // error 中断は status を "running" のまま、interrupted フラグで表す。
         assert_eq!(logger.doc.status, "running");
@@ -1021,7 +1699,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nnue-exp-test-{}", std::process::id()));
         let path = dir.join("experiments").join("rshogi-test.json");
         let mut logger = ExperimentLogger::new(path.clone(), sample_doc());
-        logger.record_superbatch(1, 0.04, 1_000_000, 10.0, Some(0.05), Some(0.8));
+        logger.record_superbatch(1, 0.04, 1_000_000, 10.0, (Some(0.05), Some(0.8)), None);
         logger.note_checkpoint("rshogi-20.bin");
         logger.note_checkpoint("rshogi-20.ckpt");
         logger.mark_finished(12.0);
@@ -1048,6 +1726,63 @@ mod tests {
     }
 
     #[test]
+    fn experiment_json_records_decided_settings_and_fingerprints_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("experiment.json");
+        let mut doc = sample_doc();
+        let base = recipe_fingerprint(&doc.params, "teacher.psv");
+        let mut sampling = crate::sampling::Sampling {
+            decided_score: Some(1000),
+            decided_accept: Some(0.25),
+            ..Default::default()
+        };
+        doc.params.sampling = SamplingParams::new(false, sampling.clone());
+        let filtered = recipe_fingerprint(&doc.params, "teacher.psv");
+        assert_ne!(base, filtered);
+        sampling.decided_accept = Some(0.5);
+        let mut changed = doc.params.clone();
+        changed.sampling = SamplingParams::new(false, sampling);
+        assert_ne!(filtered, recipe_fingerprint(&changed, "teacher.psv"));
+
+        ExperimentLogger::new(path.clone(), doc).write().unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(json["params"]["sampling"]["decided_score"], 1000);
+        assert_eq!(json["params"]["sampling"]["decided_accept"], 0.25);
+    }
+
+    #[test]
+    fn experiment_json_records_wld_skip_and_its_target_parameters() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("experiment.json");
+        let mut doc = sample_doc();
+        let base = recipe_fingerprint(&doc.params, "teacher.psv");
+        let settings = crate::sampling::WldSkip {
+            target_offset: 190.0,
+            target_scaling: 260.0,
+        };
+        let mut sampling = crate::sampling::Sampling {
+            wld_skip: Some(settings),
+            ..Default::default()
+        };
+        doc.params.sampling = SamplingParams::new(false, sampling.clone());
+        let filtered = recipe_fingerprint(&doc.params, "teacher.psv");
+        assert_ne!(base, filtered);
+        sampling.wld_skip.as_mut().unwrap().target_scaling = 300.0;
+        let mut changed = doc.params.clone();
+        changed.sampling = SamplingParams::new(false, sampling);
+        assert_ne!(filtered, recipe_fingerprint(&changed, "teacher.psv"));
+
+        ExperimentLogger::new(path.clone(), doc).write().unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            json["params"]["sampling"]["wld_skip"],
+            serde_json::json!(settings)
+        );
+    }
+
+    #[test]
     fn optional_fields_are_omitted_when_none() {
         // commit / lineage / wrm_* なし、loss_kind sigmoid の doc。
         let mut params = sample_params();
@@ -1063,7 +1798,8 @@ mod tests {
             "net".to_string(),
             1_747_000_000,
             None,
-            "nnue-train".to_string(),
+            vec!["nnue-train".to_string()],
+            None,
             None,
             params,
             sample_data(),
@@ -1082,6 +1818,82 @@ mod tests {
     }
 
     #[test]
+    fn tree_sample_flag_is_serialized_and_fingerprinted() {
+        let mut params = sample_params();
+        let original = recipe_fingerprint(&params, "samples");
+        assert!(
+            serde_json::to_value(&params)
+                .unwrap()
+                .get("tree_sample_eval_only")
+                .is_none()
+        );
+        params.sampling = SamplingParams::new(true, Default::default());
+        assert_eq!(
+            serde_json::to_value(&params).unwrap()["tree_sample_eval_only"],
+            true
+        );
+        assert_ne!(original, recipe_fingerprint(&params, "samples"));
+    }
+
+    #[test]
+    fn only_enabled_wdl_jitter_is_serialized_and_changes_recipe_fingerprint() {
+        let mut params = sample_params();
+        let original = recipe_fingerprint(&params, "teacher.psv");
+        let default_json = serde_json::to_value(&params).unwrap();
+        assert!(default_json.get("wdl_jitter").is_none());
+        params.wdl_jitter.seed = 42;
+        params.wdl_jitter.cycle = true;
+        assert_eq!(serde_json::to_value(&params).unwrap(), default_json);
+        assert_eq!(recipe_fingerprint(&params, "teacher.psv"), original);
+
+        params.wdl_jitter.batch_std = 0.125;
+        assert_ne!(recipe_fingerprint(&params, "teacher.psv"), original);
+        assert_eq!(
+            serde_json::to_value(&params).unwrap()["wdl_jitter"]["batch_std"],
+            0.125
+        );
+        params.wdl_jitter.batch_std = 0.0;
+        params.wdl_jitter.sample_std = 0.125;
+        let enabled = recipe_fingerprint(&params, "teacher.psv");
+        assert_ne!(enabled, original);
+        assert_eq!(
+            serde_json::to_value(&params).unwrap()["wdl_jitter"]["sample_std"],
+            0.125
+        );
+        params.wdl_jitter.seed = 11;
+        assert_ne!(recipe_fingerprint(&params, "teacher.psv"), enabled);
+    }
+
+    #[test]
+    fn filtered_tree_sample_accept_is_serialized_and_changes_recipe_fingerprint() {
+        let mut params = sample_params();
+        let sampling = crate::sampling::Sampling {
+            keep_rate: 0.5,
+            ..Default::default()
+        };
+        params.sampling = SamplingParams::new(false, sampling.clone());
+        assert_eq!(
+            recipe_fingerprint(&params, "teacher.psv"),
+            0xd708_cd9a_08df_7e83
+        );
+        assert!(
+            serde_json::to_value(&params).unwrap()["sampling"]
+                .get("tree_sample_accept")
+                .is_none()
+        );
+
+        params.sampling = SamplingParams::new(true, sampling);
+        assert_eq!(
+            serde_json::to_value(&params).unwrap()["sampling"]["tree_sample_accept"],
+            1.0
+        );
+        assert_ne!(
+            recipe_fingerprint(&params, "teacher.psv"),
+            0x64fa_6b52_5f2f_869c
+        );
+    }
+
+    #[test]
     fn dual_label_mode_is_serialized() {
         let mut params = sample_params();
         params.dual_label_psv = Some("gated".to_string());
@@ -1090,7 +1902,8 @@ mod tests {
             "net".to_string(),
             1_747_000_000,
             None,
-            "nnue-train".to_string(),
+            vec!["nnue-train".to_string()],
+            None,
             None,
             params,
             sample_data(),
@@ -1111,7 +1924,8 @@ mod tests {
             "net".to_string(),
             1_747_000_000,
             None,
-            "nnue-train".to_string(),
+            vec!["nnue-train".to_string()],
+            None,
             None,
             params,
             sample_data(),

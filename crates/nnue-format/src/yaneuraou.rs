@@ -15,7 +15,7 @@ const YO_NETWORK_HASH: u32 = 0x6333_718a;
 /// YaneuraOu SFNN が要求する KingRank9 LayerStack 数。
 pub const YANEURAOU_LAYER_STACKS: usize = 9;
 
-/// progress kp abs routing で受理する LayerStack 数の上限 (tatara `progresskpabs` と同じ範囲)。
+/// progress kp abs routing で受理する LayerStack 数の上限。
 pub const MAX_PROGRESS_KPABS_BUCKETS: usize = 9;
 
 /// YaneuraOu SFNN の LayerStack 選択規則。Network 構造名の末尾 token に対応し、
@@ -32,13 +32,14 @@ pub enum YaneuraOuRouting {
 const MAX_FT_OUT: usize = 8192;
 const MAX_HIDDEN_DIM: usize = 4096;
 
+#[derive(Debug)]
 struct YoFeature {
     feature_set: FeatureSet,
     yo_name: &'static str,
     gen_key: &'static str,
 }
 
-const YO_FEATURES: [YoFeature; 5] = [
+static YO_FEATURES: [YoFeature; 5] = [
     YoFeature {
         feature_set: FeatureSet::HalfKp,
         yo_name: "HalfKP",
@@ -84,6 +85,12 @@ pub fn save_yaneuraou_with_routing<W: Write>(
     weights: &LayerStackWeights,
     routing: YaneuraOuRouting,
 ) -> io::Result<()> {
+    if weights.ft_qa != crate::layerstack_weights::FtQa::Qa127 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "YaneuraOu output requires a LayerStack FT scale of 127",
+        ));
+    }
     let arch = architecture(weights, routing)?;
     validate_weights(&arch, weights)?;
 
@@ -140,7 +147,7 @@ pub fn save_yaneuraou_with_routing<W: Write>(
 
 #[derive(Debug)]
 struct Architecture {
-    feature_set: FeatureSet,
+    feature: &'static YoFeature,
     ft_out: usize,
     l1_out: usize,
     l2_out: usize,
@@ -152,9 +159,15 @@ fn architecture(
     weights: &LayerStackWeights,
     routing: YaneuraOuRouting,
 ) -> io::Result<Architecture> {
-    let feature_set = FeatureSet::ALL
-        .into_iter()
-        .find(|feature_set| feature_set.spec() == weights.feature_set)
+    if weights.head == crate::LayerStackHead::DenseConcat {
+        return invalid_input("DenseConcat cannot be converted to YaneuraOu SFNN");
+    }
+    if weights.bucket_spec.is_some() {
+        return invalid_input("spec bucket routing is not representable in YaneuraOu SFNN");
+    }
+    let feature = YO_FEATURES
+        .iter()
+        .find(|feature| feature.feature_set.spec() == weights.feature_set)
         .ok_or_else(|| invalid_input_err("feature set is not representable in YaneuraOu SFNN"))?;
     let ft_out = weights.ft_b.len();
     let l1_out = weights.l1_shared_bias.len();
@@ -176,7 +189,7 @@ fn architecture(
     }
     let l2_out = weights.l2_b.len().checked_div(num_buckets).unwrap_or(0);
     Ok(Architecture {
-        feature_set,
+        feature,
         ft_out,
         l1_out,
         l2_out,
@@ -186,11 +199,8 @@ fn architecture(
 }
 
 fn arch_string(arch: &Architecture) -> String {
-    let feature = YO_FEATURES
-        .iter()
-        .find(|feature| feature.feature_set == arch.feature_set)
-        .expect("every FeatureSet has a YaneuraOu mapping");
-    let input_size = arch.feature_set.spec().ft_in();
+    let feature = arch.feature;
+    let input_size = feature.feature_set.spec().ft_in();
     let h1 = arch.l1_out - 1;
     // 生成器 (`nnue_arch_gen.py`) は layer stack token を `_` で連結し、bucket が 1 つの
     // ときは token を付けない。`SFNN-1536` は KingRank9 の既定構造に限る。
@@ -200,7 +210,7 @@ fn arch_string(arch: &Architecture) -> String {
         YaneuraOuRouting::ProgressKpAbs => format!("_progress{}", arch.num_buckets),
     };
     let network = if arch.routing == YaneuraOuRouting::KingRank9
-        && arch.feature_set == FeatureSet::HalfKaHmMerged
+        && feature.feature_set == FeatureSet::HalfKaHmMerged
         && arch.ft_out == 1536
         && arch.l1_out == 16
         && arch.l2_out == 32
@@ -242,7 +252,7 @@ fn validate_weights(arch: &Architecture, weights: &LayerStackWeights) -> io::Res
         ));
     }
     let l2_in = (arch.l1_out - 1) * 2;
-    let spec = arch.feature_set.spec();
+    let spec = arch.feature.feature_set.spec();
     let lengths = [
         ("ft_b", weights.ft_b.len(), arch.ft_out),
         ("ft_w", weights.ft_w.len(), spec.ft_in() * arch.ft_out),
@@ -422,6 +432,18 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_feature_set_without_a_yaneuraou_sfnn_counterpart() {
+        let spec = FeatureSet::HalfKpKingSafetyDistinguishGolds.spec();
+        let weights = LayerStackWeights::zeroed(spec, 128, 16, 32, YANEURAOU_LAYER_STACKS);
+        for routing in [YaneuraOuRouting::KingRank9, YaneuraOuRouting::ProgressKpAbs] {
+            let mut bytes = Vec::new();
+            let error = save_yaneuraou_with_routing(&mut bytes, &weights, routing).unwrap_err();
+            assert!(error.to_string().contains("feature set"), "{error}");
+            assert!(bytes.is_empty());
+        }
+    }
+
+    #[test]
     fn progress_kpabs_architecture_names_follow_generator_tokens() {
         let cases = [
             (
@@ -554,5 +576,21 @@ mod tests {
         assert!(output[11..40].iter().all(|&byte| byte == 0));
         assert_eq!(&output[40..43], &[255, 254, 253]);
         assert!(output[43..72].iter().all(|&byte| byte == 0));
+    }
+}
+
+#[cfg(test)]
+mod spec_routing_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_spec_routing_without_writing_output() {
+        let mut weights = LayerStackWeights::zeroed(FeatureSet::HalfKp.spec(), 128, 16, 32, 9);
+        weights.bucket_spec = Some("ownking:2/3+oppking:2/3".parse().unwrap());
+        for routing in [YaneuraOuRouting::KingRank9, YaneuraOuRouting::ProgressKpAbs] {
+            let mut bytes = Vec::new();
+            assert!(save_yaneuraou_with_routing(&mut bytes, &weights, routing).is_err());
+            assert!(bytes.is_empty());
+        }
     }
 }
